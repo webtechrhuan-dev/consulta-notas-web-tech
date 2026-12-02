@@ -21,7 +21,10 @@ builder.Services.AddEndpointsApiExplorer();
 var jwtSecret = builder.Configuration["Auth:JwtSecret"];
 if (string.IsNullOrWhiteSpace(jwtSecret) || Encoding.UTF8.GetByteCount(jwtSecret) < 32)
     jwtSecret = null;
-builder.Services.AddDbContext<AppDbContext>(options => options.UseNpgsql(builder.Configuration.GetConnectionString("Postgres") ?? "Host=localhost;Database=consulta_notas;Username=not-configured;Password=not-configured"));
+if (builder.Configuration["Database:Provider"] == "InMemory")
+    builder.Services.AddDbContext<AppDbContext>(options => options.UseInMemoryDatabase("consulta-notas-tests"));
+else
+    builder.Services.AddDbContext<AppDbContext>(options => options.UseNpgsql(builder.Configuration.GetConnectionString("Postgres") ?? "Host=localhost;Database=consulta_notas;Username=not-configured;Password=not-configured"));
 builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme).AddJwtBearer(options =>
 {
     options.TokenValidationParameters = new TokenValidationParameters
@@ -126,7 +129,7 @@ app.MapPost("/api/nfe/consultar-chave", async (HttpRequest request, IConfigurati
     {
         await using var certificateStream = new MemoryStream();
         await certificateFile.CopyToAsync(certificateStream, cancellationToken);
-        using var certificate = new X509Certificate2(
+        using var certificate = X509CertificateLoader.LoadPkcs12(
             certificateStream.ToArray(), password, X509KeyStorageFlags.EphemeralKeySet);
 
         if (!certificate.HasPrivateKey)
@@ -155,7 +158,7 @@ app.MapPost("/api/nfe/consultar-chave", async (HttpRequest request, IConfigurati
         content.Headers.ContentType.Parameters.Add(new NameValueHeaderValue(
             "action", "\"http://www.portalfiscal.inf.br/nfe/wsdl/NFeDistribuicaoDFe/nfeDistDFeInteresse\""));
 
-        using var response = await client.PostAsync(endpointUri, content, cancellationToken);
+        using var response = await client.PostAsync(endpointUri!, content, cancellationToken);
         if (!response.IsSuccessStatusCode)
             return Results.Problem(title: "Falha na comunicação com a SEFAZ.", statusCode: StatusCodes.Status502BadGateway);
 
@@ -313,4 +316,6 @@ sealed record SefazDocument(string? Nsu, string? Schema, string Xml);
 sealed record LoginRequest(string Email, string Password);
 sealed record BootstrapRequest(string Token, string Email, string Password);
 sealed record AdminUserRequest(string Email, string Password, bool IsAdmin);
+
+public partial class Program { }
 
