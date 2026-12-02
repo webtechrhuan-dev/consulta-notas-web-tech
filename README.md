@@ -35,3 +35,20 @@ Os testes usam somente fixtures locais e não chamam a SEFAZ.
 - Certificados A1 e senhas ficam somente em memória; XML fiscal não é persistido por padrão.
 - Produção permanece bloqueada por `Sefaz__PermitirProducao=false`.
 - Ainda pendentes: autorização detalhada por cliente/consulta, criação administrativa de usuários, testes completos de integração HTTP/persistência, validação com certificado autorizado e geração de DANFE.
+
+
+## Interface web (em desenvolvimento)
+
+A interface Next.js está conectada aos endpoints de login, listagem de clientes autorizados e consulta por chave. Configure a URL pública da API copiando `apps/web/.env.example` para `apps/web/.env.local` e ajustando `NEXT_PUBLIC_API_URL`. Essa variável contém somente a URL pública da API, nunca segredos.
+
+Execute localmente:
+
+```bash
+cd apps/web
+npm install
+npm run dev
+```
+
+O JWT é mantido apenas no estado da página e não é gravado em localStorage/sessionStorage; ao recarregar, será necessário entrar novamente. O certificado A1 e sua senha são enviados ao endpoint durante a consulta e não são persistidos pelo frontend. A interface exibe o status e a contagem de documentos retornados; download de XML e geração de DANFE ainda não estão implementados.
+
+A integração visual ainda requer teste local de ponta a ponta. Não houve build do frontend ou teste de navegador nesta execução, nem chamada real à SEFAZ.
