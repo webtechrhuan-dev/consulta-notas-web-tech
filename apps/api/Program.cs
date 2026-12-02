@@ -59,11 +59,42 @@ app.MapPost("/api/auth/login", async (LoginRequest input, AppDbContext? db, ICon
     if (db is null || string.IsNullOrWhiteSpace(config["Auth:JwtSecret"])) return Results.Problem("Autenticação não configurada.", statusCode: 503);
     var user = await db.Users.SingleOrDefaultAsync(x => x.Email == input.Email.Trim().ToLowerInvariant());
     if (user is null || !user.IsActive || !PasswordService.Verify(input.Password, user.PasswordHash)) return Results.Unauthorized();
-    var token = new JwtSecurityTokenHandler().WriteToken(new JwtSecurityToken(claims: [new Claim(ClaimTypes.NameIdentifier, user.Id.ToString()), new Claim(ClaimTypes.Email, user.Email)], expires: DateTime.UtcNow.AddMinutes(config.GetValue("Auth:TokenMinutes", 30)), signingCredentials: new SigningCredentials(new SymmetricSecurityKey(Encoding.UTF8.GetBytes(config["Auth:JwtSecret"]!)), SecurityAlgorithms.HmacSha256)));
+    var claims = new[] { new Claim(ClaimTypes.NameIdentifier, user.Id.ToString()), new Claim(ClaimTypes.Email, user.Email), new Claim(ClaimTypes.Role, user.IsAdmin ? "Admin" : "User") };
+    var token = new JwtSecurityTokenHandler().WriteToken(new JwtSecurityToken(claims: claims, expires: DateTime.UtcNow.AddMinutes(config.GetValue("Auth:TokenMinutes", 30)), signingCredentials: new SigningCredentials(new SymmetricSecurityKey(Encoding.UTF8.GetBytes(config["Auth:JwtSecret"]!)), SecurityAlgorithms.HmacSha256)));
     return Results.Ok(new { token, expiresInMinutes = config.GetValue("Auth:TokenMinutes", 30) });
 });
 
-app.MapPost("/api/nfe/consultar-chave", async (HttpRequest request, IConfiguration configuration, CancellationToken cancellationToken) =>
+app.MapPost("/api/admin/bootstrap", async (BootstrapRequest input, AppDbContext db, IConfiguration config) =>
+{
+    var expected = config["Auth:BootstrapToken"];
+    if (string.IsNullOrWhiteSpace(expected) || !CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(expected), Encoding.UTF8.GetBytes(input.Token))) return Results.Unauthorized();
+    if (await db.Users.AnyAsync()) return Results.Conflict(new { erro = "O bootstrap já foi utilizado." });
+    var user = new User { Email = input.Email.Trim().ToLowerInvariant(), PasswordHash = PasswordService.Hash(input.Password), IsAdmin = true };
+    db.Users.Add(user);
+    await db.SaveChangesAsync();
+    return Results.Created("/api/admin/users/" + user.Id, new { user.Id, user.Email });
+});
+
+app.MapPost("/api/admin/users", async (AdminUserRequest input, AppDbContext db, ClaimsPrincipal principal) =>
+{
+    var user = new User { Email = input.Email.Trim().ToLowerInvariant(), PasswordHash = PasswordService.Hash(input.Password), IsAdmin = input.IsAdmin };
+    db.Users.Add(user);
+    await db.SaveChangesAsync();
+    return Results.Created("/api/admin/users/" + user.Id, new { user.Id, user.Email, user.IsAdmin });
+}).RequireAuthorization(policy => policy.RequireRole("Admin"));
+
+app.MapPost("/api/admin/users/{userId:guid}/clients/{clientId:guid}", async (Guid userId, Guid clientId, AppDbContext db) =>
+{
+    if (!await db.Users.AnyAsync(x => x.Id == userId) || !await db.Clients.AnyAsync(x => x.Id == clientId)) return Results.NotFound();
+    if (!await db.UserClients.AnyAsync(x => x.UserId == userId && x.ClientId == clientId))
+    {
+        db.UserClients.Add(new UserClient { UserId = userId, ClientId = clientId });
+        await db.SaveChangesAsync();
+    }
+    return Results.NoContent();
+}).RequireAuthorization(policy => policy.RequireRole("Admin"));
+
+app.MapPost("/api/nfe/consultar-chave", async (HttpRequest request, IConfiguration configuration, AppDbContext db, ClaimsPrincipal principal, CancellationToken cancellationToken) =>
 {
     if (!request.HasFormContentType)
         return Results.BadRequest(new { erro = "Envie multipart/form-data." });
@@ -76,6 +107,10 @@ app.MapPost("/api/nfe/consultar-chave", async (HttpRequest request, IConfigurati
     var certificateFile = form.Files.GetFile("certificado");
     var password = form["senha"].ToString();
     var interestedCnpj = DigitsOnly(form["cnpjInteressado"]);
+    if (!Guid.TryParse(form["clienteId"], out var clientId)) return Results.BadRequest(new { erro = "Cliente obrigatório." });
+    if (!Guid.TryParse(principal.FindFirstValue(ClaimTypes.NameIdentifier), out var userId)) return Results.Unauthorized();
+    var grant = await db.UserClients.Where(x => x.UserId == userId && x.ClientId == clientId).ToListAsync(cancellationToken);
+    if (!ClientAccessPolicy.CanAccess(userId, clientId, grant)) return Results.Forbid();
 
     if (certificateFile is null || certificateFile.Length == 0 || string.IsNullOrWhiteSpace(password))
         return Results.BadRequest(new { erro = "Certificado A1 e senha são obrigatórios." });
@@ -126,6 +161,8 @@ app.MapPost("/api/nfe/consultar-chave", async (HttpRequest request, IConfigurati
 
         var responseXml = await response.Content.ReadAsStringAsync(cancellationToken);
         var result = SefazResponseParser.Parse(responseXml);
+        db.Consultations.Add(new Consultation { UserId = userId, ClientId = clientId, AccessKeyLast4 = accessKey[^4..], StatusCode = result.StatusCode, Reason = result.Reason });
+        await db.SaveChangesAsync(cancellationToken);
         return Results.Ok(new
         {
             ambiente = environment.ToString().ToLowerInvariant(),
@@ -155,7 +192,25 @@ app.MapPost("/api/nfe/consultar-chave", async (HttpRequest request, IConfigurati
     {
         return Results.Problem(title: "Não foi possível conectar ao serviço da SEFAZ.", statusCode: StatusCodes.Status502BadGateway);
     }
+    catch (DbUpdateException)
+    {
+        return Results.Problem(title: "A consulta foi concluída, mas não foi possível salvar seus metadados.", statusCode: StatusCodes.Status503ServiceUnavailable);
+    }
 }).RequireAuthorization().RequireRateLimiting("consulta");
+
+app.MapGet("/api/clients", async (AppDbContext db, ClaimsPrincipal principal, CancellationToken ct) =>
+{
+    if (!Guid.TryParse(principal.FindFirstValue(ClaimTypes.NameIdentifier), out var userId)) return Results.Unauthorized();
+    var clients = await db.UserClients.Where(x => x.UserId == userId).Join(db.Clients, x => x.ClientId, x => x.Id, (_, client) => new { client.Id, client.Document, client.LegalName }).ToListAsync(ct);
+    return Results.Ok(clients);
+}).RequireAuthorization();
+
+app.MapGet("/api/consultas/{id:guid}", async (Guid id, AppDbContext db, ClaimsPrincipal principal, CancellationToken ct) =>
+{
+    if (!Guid.TryParse(principal.FindFirstValue(ClaimTypes.NameIdentifier), out var userId)) return Results.Unauthorized();
+    var item = await db.Consultations.Where(x => x.Id == id && x.UserId == userId).Select(x => new { x.Id, x.ClientId, x.AccessKeyLast4, x.StatusCode, x.Reason, x.CreatedAt }).SingleOrDefaultAsync(ct);
+    return item is null ? Results.NotFound() : Results.Ok(item);
+}).RequireAuthorization();
 
 app.Run();
 
@@ -256,4 +311,6 @@ static class SefazResponseParser
 sealed record SefazResult(string StatusCode, string Reason, IReadOnlyList<SefazDocument> Documents);
 sealed record SefazDocument(string? Nsu, string? Schema, string Xml);
 sealed record LoginRequest(string Email, string Password);
+sealed record BootstrapRequest(string Token, string Email, string Password);
+sealed record AdminUserRequest(string Email, string Password, bool IsAdmin);
 
