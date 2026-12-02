@@ -1,0 +1,15 @@
+node_modules/
+.next/
+out/
+dist/
+.env
+.env.*
+!.env.example
+*.pfx
+*.p12
+*.key
+*.pem
+bin/
+obj/
+.vscode/
+.DS_Store
