@@ -1,20 +1,37 @@
 # Consulta de Notas — Web Tech
 
-Aplicação web para consultar NF-e com autorização do cliente, obter XML quando permitido pela SEFAZ e gerar DANFE em PDF.
+Aplicação web para consultar NF-e com autorização do cliente, obter documentos quando permitidos pela SEFAZ e disponibilizar XML/DANFE somente após validação. A branch atual não habilita produção nem gera DANFE.
 
-## Estrutura inicial
-- `apps/web`: interface Next.js (App Router).
-- `apps/api`: API ASP.NET Core a ser adicionada.
-- PostgreSQL no Neon; credenciais somente por variáveis de ambiente.
+## Stack
+- `apps/web`: Next.js, React e TypeScript.
+- `apps/api`: ASP.NET Core Web API em .NET 10.
+- PostgreSQL/Neon via Npgsql e EF Core.
+- Integração SEFAZ por SOAP/mTLS, sempre em homologação por padrão.
 
-## Desenvolvimento web
+## API local
+1. Copie `apps/api/.env.example` para o ambiente local e substitua os valores fictícios.
+2. Configure `ConnectionStrings__Postgres` para o Neon. Nunca versione a connection string real.
+3. Revise e aplique manualmente `apps/api/Migrations/001_initial.sql`; a migration é não destrutiva e não é executada automaticamente.
+4. Execute:
+
 ```bash
-cd apps/web
-npm install
-npm run dev
+dotnet build apps/api/ConsultaNotas.Api.csproj
+dotnet run --project apps/api/ConsultaNotas.Api.csproj
 ```
 
-## Segurança
-- Não versionar certificados digitais, senhas ou segredos.
-- Não armazenar arquivos de certificado nem senhas no banco.
-- Consultas devem respeitar autorização do titular e regras/limites da SEFAZ.
+O login usa JWT e PBKDF2-HMAC-SHA512. Não existe usuário/senha padrão. A criação de usuários deve ser feita por procedimento administrativo seguro, ainda não exposto por endpoint público.
+
+## Testes
+
+```bash
+dotnet test tests/ConsultaNotas.Api.Tests/ConsultaNotas.Api.Tests.csproj
+```
+
+Os testes usam somente fixtures locais e não chamam a SEFAZ.
+
+## Segurança e limitações
+- O endpoint de consulta exige JWT e rate limiting por usuário/IP.
+- CORS depende de `Web__Origin`; não use curingas em produção.
+- Certificados A1 e senhas ficam somente em memória; XML fiscal não é persistido por padrão.
+- Produção permanece bloqueada por `Sefaz__PermitirProducao=false`.
+- Ainda pendentes: autorização detalhada por cliente/consulta, criação administrativa de usuários, testes completos de integração HTTP/persistência, validação com certificado autorizado e geração de DANFE.
