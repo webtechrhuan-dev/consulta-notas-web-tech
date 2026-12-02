@@ -6,9 +6,34 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Xml;
 using System.Xml.Linq;
+using System.IdentityModel.Tokens.Jwt;
+using System.Security.Claims;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.RateLimiting;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.IdentityModel.Tokens;
+using ConsultaNotas.Api.Data;
+using ConsultaNotas.Api.Security;
+using System.Threading.RateLimiting;
 
 var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddEndpointsApiExplorer();
+var jwtSecret = builder.Configuration["Auth:JwtSecret"];
+if (string.IsNullOrWhiteSpace(jwtSecret) || Encoding.UTF8.GetByteCount(jwtSecret) < 32)
+    jwtSecret = null;
+builder.Services.AddDbContext<AppDbContext>(options => options.UseNpgsql(builder.Configuration.GetConnectionString("Postgres") ?? "Host=localhost;Database=consulta_notas;Username=not-configured;Password=not-configured"));
+builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme).AddJwtBearer(options =>
+{
+    options.TokenValidationParameters = new TokenValidationParameters
+    {
+        ValidateIssuerSigningKey = true, IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwtSecret ?? "development-only-secret-disabled".PadRight(32, 'x'))),
+        ValidateIssuer = false, ValidateAudience = false, ValidateLifetime = true, ClockSkew = TimeSpan.FromSeconds(30)
+    };
+});
+builder.Services.AddAuthorization();
+builder.Services.AddRateLimiter(options => options.AddPolicy("consulta", context =>
+    RateLimitPartition.GetFixedWindowLimiter(context.User.FindFirstValue(ClaimTypes.NameIdentifier) ?? context.Connection.RemoteIpAddress?.ToString() ?? "unknown", _ => new FixedWindowRateLimiterOptions
+    { PermitLimit = builder.Configuration.GetValue("Security:RateLimitPerMinute", 10), Window = TimeSpan.FromMinutes(1), QueueLimit = 0 })));
 builder.Services.AddCors(options =>
 {
     var origin = builder.Configuration["Web:Origin"];
@@ -24,7 +49,19 @@ builder.Services.AddHealthChecks();
 
 var app = builder.Build();
 app.UseCors();
+app.UseRateLimiter();
+app.UseAuthentication();
+app.UseAuthorization();
 app.MapHealthChecks("/health");
+
+app.MapPost("/api/auth/login", async (LoginRequest input, AppDbContext? db, IConfiguration config) =>
+{
+    if (db is null || string.IsNullOrWhiteSpace(config["Auth:JwtSecret"])) return Results.Problem("Autenticação não configurada.", statusCode: 503);
+    var user = await db.Users.SingleOrDefaultAsync(x => x.Email == input.Email.Trim().ToLowerInvariant());
+    if (user is null || !user.IsActive || !PasswordService.Verify(input.Password, user.PasswordHash)) return Results.Unauthorized();
+    var token = new JwtSecurityTokenHandler().WriteToken(new JwtSecurityToken(claims: [new Claim(ClaimTypes.NameIdentifier, user.Id.ToString()), new Claim(ClaimTypes.Email, user.Email)], expires: DateTime.UtcNow.AddMinutes(config.GetValue("Auth:TokenMinutes", 30)), signingCredentials: new SigningCredentials(new SymmetricSecurityKey(Encoding.UTF8.GetBytes(config["Auth:JwtSecret"]!)), SecurityAlgorithms.HmacSha256)));
+    return Results.Ok(new { token, expiresInMinutes = config.GetValue("Auth:TokenMinutes", 30) });
+});
 
 app.MapPost("/api/nfe/consultar-chave", async (HttpRequest request, IConfiguration configuration, CancellationToken cancellationToken) =>
 {
@@ -118,7 +155,7 @@ app.MapPost("/api/nfe/consultar-chave", async (HttpRequest request, IConfigurati
     {
         return Results.Problem(title: "Não foi possível conectar ao serviço da SEFAZ.", statusCode: StatusCodes.Status502BadGateway);
     }
-});
+}).RequireAuthorization().RequireRateLimiting("consulta");
 
 app.Run();
 
@@ -218,4 +255,5 @@ static class SefazResponseParser
 
 sealed record SefazResult(string StatusCode, string Reason, IReadOnlyList<SefazDocument> Documents);
 sealed record SefazDocument(string? Nsu, string? Schema, string Xml);
+sealed record LoginRequest(string Email, string Password);
 
