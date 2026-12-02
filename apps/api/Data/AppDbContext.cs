@@ -7,6 +7,7 @@ public sealed class AppDbContext(DbContextOptions<AppDbContext> options) : DbCon
     public DbSet<User> Users => Set<User>();
     public DbSet<Client> Clients => Set<Client>();
     public DbSet<Consultation> Consultations => Set<Consultation>();
+    public DbSet<UserClient> UserClients => Set<UserClient>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -16,6 +17,8 @@ public sealed class AppDbContext(DbContextOptions<AppDbContext> options) : DbCon
         modelBuilder.Entity<Consultation>().Property(x => x.AccessKeyLast4).HasMaxLength(4);
         modelBuilder.Entity<Consultation>().Property(x => x.StatusCode).HasMaxLength(10);
         modelBuilder.Entity<Consultation>().Property(x => x.Reason).HasMaxLength(500);
+        modelBuilder.Entity<UserClient>().HasKey(x => new { x.UserId, x.ClientId });
+        modelBuilder.Entity<UserClient>().HasIndex(x => x.ClientId);
     }
 }
 
@@ -24,6 +27,7 @@ public sealed class User
     public Guid Id { get; set; } = Guid.NewGuid();
     public required string Email { get; set; }
     public required string PasswordHash { get; set; }
+    public bool IsAdmin { get; set; }
     public bool IsActive { get; set; } = true;
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
 }
@@ -45,4 +49,11 @@ public sealed class Consultation
     public required string StatusCode { get; set; }
     public required string Reason { get; set; }
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
+}
+
+public sealed class UserClient
+{
+    public required Guid UserId { get; set; }
+    public required Guid ClientId { get; set; }
+    public DateTimeOffset GrantedAt { get; set; } = DateTimeOffset.UtcNow;
 }
