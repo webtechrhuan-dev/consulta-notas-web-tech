@@ -11,6 +11,10 @@ public sealed class AppDbContext(DbContextOptions<AppDbContext> options) : DbCon
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
+        modelBuilder.Entity<User>().ToTable("users");
+        modelBuilder.Entity<Client>().ToTable("app_clients");
+        modelBuilder.Entity<Consultation>().ToTable("app_consultations");
+        modelBuilder.Entity<UserClient>().ToTable("user_clients");
         modelBuilder.Entity<User>().HasIndex(x => x.Email).IsUnique();
         modelBuilder.Entity<Client>().HasIndex(x => x.Document).IsUnique();
         modelBuilder.Entity<Consultation>().HasIndex(x => new { x.UserId, x.CreatedAt });
