@@ -1,6 +1,7 @@
 using System.IO.Compression;
 using System.Net.Http.Headers;
 using System.Security.Cryptography.X509Certificates;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Xml;
@@ -66,7 +67,7 @@ app.MapPost("/api/nfe/consultar-chave", async (HttpRequest request, IConfigurati
         if (environment == SefazEnvironment.Production && !configuration.GetValue<bool>("Sefaz:PermitirProducao"))
             return Results.Problem(title: "Produção desabilitada.", statusCode: StatusCodes.Status403Forbidden);
 
-        var endpoint = configuration[$"Sefaz:Endpoints:{environment}:91"];
+        var endpoint = configuration[$"Sefaz:Endpoints:{environment}:91"] ?? string.Empty;
         if (!Uri.TryCreate(endpoint, UriKind.Absolute, out var endpointUri) || endpointUri.Scheme != Uri.UriSchemeHttps)
             return Results.Problem(title: "Endpoint SEFAZ não configurado.", statusCode: StatusCodes.Status503ServiceUnavailable);
 
@@ -128,7 +129,7 @@ enum SefazEnvironment { Homologation, Production }
 static class AccessKeyValidator
 {
     private static readonly Regex Digits = new("^\\d{44}$", RegexOptions.Compiled);
-    public static string Normalize(string? value) => DigitsOnly(value);
+    public static string Normalize(string? value) => new((value ?? string.Empty).Where(char.IsDigit).ToArray());
     public static bool IsValid(string value)
     {
         if (!Digits.IsMatch(value)) return false;
@@ -173,17 +174,20 @@ static class SefazSoap
     public static string BuildDistributionRequest(SefazEnvironment environment, string cnpj, string accessKey)
     {
         var tpAmb = environment == SefazEnvironment.Production ? "1" : "2";
-        return $"""<?xml version="1.0" encoding="utf-8"?>
-<soap12:Envelope xmlns:soap12="http://www.w3.org/2003/05/soap-envelope">
-  <soap12:Body>
-    <nfeDistDFeInteresse xmlns="http://www.portalfiscal.inf.br/nfe/wsdl/NFeDistribuicaoDFe">
-      <nfeDadosMsg><distDFeInt versao="1.01" xmlns="http://www.portalfiscal.inf.br/nfe">
-        <tpAmb>{tpAmb}</tpAmb><cUFAutor>91</cUFAutor><CNPJ>{cnpj}</CNPJ>
-        <consChNFe><chNFe>{accessKey}</chNFe></consChNFe>
-      </distDFeInt></nfeDadosMsg>
-    </nfeDistDFeInteresse>
-  </soap12:Body>
-</soap12:Envelope>""";
+        return string.Join(Environment.NewLine, new[]
+        {
+            "<?xml version='1.0' encoding='utf-8'?>",
+            "<soap12:Envelope xmlns:soap12='http://www.w3.org/2003/05/soap-envelope'>",
+            "  <soap12:Body>",
+            "    <nfeDistDFeInteresse xmlns='http://www.portalfiscal.inf.br/nfe/wsdl/NFeDistribuicaoDFe'>",
+            "      <nfeDadosMsg><distDFeInt versao='1.01' xmlns='http://www.portalfiscal.inf.br/nfe'>",
+            $"        <tpAmb>{tpAmb}</tpAmb><cUFAutor>91</cUFAutor><CNPJ>{cnpj}</CNPJ>",
+            $"        <consChNFe><chNFe>{accessKey}</chNFe></consChNFe>",
+            "      </distDFeInt></nfeDadosMsg>",
+            "    </nfeDistDFeInteresse>",
+            "  </soap12:Body>",
+            "</soap12:Envelope>"
+        });
     }
 }
 
@@ -214,3 +218,4 @@ static class SefazResponseParser
 
 sealed record SefazResult(string StatusCode, string Reason, IReadOnlyList<SefazDocument> Documents);
 sealed record SefazDocument(string? Nsu, string? Schema, string Xml);
+
