@@ -1,19 +1,22 @@
 # API — Consulta de Notas
 
-API inicial em ASP.NET Core (.NET 10). O certificado A1 e sua senha são recebidos em memória para a chamada e não são gravados em disco, banco ou logs.
+ASP.NET Core Web API em .NET 10. A consulta recebe um certificado A1 somente em memória, valida a chave de acesso e interpreta o retorno cStat/xMotivo e docZip (Base64 + GZip). O XML fiscal não é gravado nem incluído em logs.
+
+## Configuração
+
+Use variáveis de ambiente. Exemplo:
+
+    Web__Origin=https://localhost:3000
+    Sefaz__Ambiente=homologacao
+    Sefaz__PermitirProducao=false
+    Sefaz__TimeoutSeconds=45
+    Sefaz__Endpoints__Homologation__91=https://endpoint-oficial-configurado-pelo-operador
+    Sefaz__Endpoints__Production__91=https://endpoint-oficial-configurado-pelo-operador
+
+Os endpoints devem ser preenchidos pelo operador conforme a documentação oficial vigente da NF-e e da UF/ambiente. A API permanece em homologação por padrão e bloqueia produção sem habilitação explícita.
 
 ## Executar
-```bash
-dotnet run --project apps/api/ConsultaNotas.Api.csproj
-```
 
-## Endpoint de integração inicial
-`POST /api/nfe/consultar-chave` — multipart/form-data:
-- `chave`: chave de acesso com 44 dígitos
-- `cnpjInteressado`: CNPJ de 14 dígitos que consta como ator autorizado
-- `certificado`: arquivo A1 (.pfx/.p12)
-- `senha`: senha do certificado
+    dotnet run --project apps/api/ConsultaNotas.Api.csproj
 
-Por padrão usa homologação. Para produção, configurar `Sefaz:Ambiente=producao` por variável de ambiente `Sefaz__Ambiente`.
-
-**Estado:** primeira chamada SOAP e autenticação mTLS implementadas como base. Ainda falta validar com certificado autorizado em homologação, interpretar cStat/xMotivo, decodificar docZip (gzip/base64), aplicar limites/rate limit, autenticação de usuários, auditoria segura e gerar DANFE PDF. Não habilitar produção antes dos testes e revisão fiscal/segurança.
+A integração real exige certificado autorizado, rede, cadeia de confiança e configuração oficial do ambiente. Não há fixture real nem consulta SEFAZ automática nos testes deste repositório.
