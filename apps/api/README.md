@@ -24,10 +24,11 @@ A migration `Migrations/001_initial.sql` cria apenas tabelas ausentes de usuári
 
 ## Provisionamento inicial
 
-Defina `Auth__BootstrapToken`, `Auth__JwtSecret`, `Auth__InitialAdminEmail` e `Auth__InitialAdminPassword` fora do código; o repositório não contém credenciais padrão. O bootstrap deve ser executado uma única vez por procedimento operacional controlado e removido/rotacionado depois. Os endpoints `/api/admin/*` exigem a função `Admin`.
+Defina `Auth__BootstrapToken` e `Auth__JwtSecret` fora do código; o repositório não contém credenciais padrão. Envie email e senha escolhidos pelo operador somente no pedido de bootstrap por canal HTTPS protegido, execute-o uma única vez e remova/rotacione o token depois. Os endpoints `/api/admin/*` exigem a função `Admin`.
 
 A migration adiciona `users.is_admin` e `user_clients` em relação ao schema inicial desta branch. Como o schema Neon real não foi inspecionado nesta execução, revise nomes, tipos e constraints antes de aplicar. Comando futuro, somente após autorização:
 
     psql "$ConnectionStrings__Postgres" -v ON_ERROR_STOP=1 -f apps/api/Migrations/001_initial.sql
 
 Nenhuma migration foi executada nesta tarefa. A integração SEFAZ continua sem validação com certificado autorizado e produção permanece bloqueada.
+
