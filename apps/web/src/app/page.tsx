@@ -1,1 +1,85 @@
-export default function Home(){return <main className="shell"><header className="topbar"><a className="brand" href="#"><span className="brand-mark">W</span><span>WEB <b>TECH</b></span></a><span className="secure"><span className="secure-dot"/>Ambiente de consulta</span></header><section className="hero"><p className="eyebrow">CONSULTA FISCAL</p><h1>Suas notas fiscais,<br/><span>em um só lugar.</span></h1><p className="intro">Consulte NF-e com autorização do cliente e organize o acesso aos arquivos fiscais.</p><div className="panel"><div className="panel-heading"><div><h2>Consultar NF-e</h2><p>Informe a chave de acesso ou os dados da nota.</p></div><span className="step">01 / 02</span></div><div className="field"><label htmlFor="accessKey">Chave de acesso (44 dígitos)</label><input id="accessKey" inputMode="numeric" maxLength={44} placeholder="00000000000000000000000000000000000000000000"/></div><div className="divider"><span>ou</span></div><div className="row"><div className="field"><label htmlFor="cnpj">CNPJ do emitente</label><input id="cnpj" inputMode="numeric" placeholder="00.000.000/0000-00"/></div><div className="field"><label htmlFor="number">Número da NF-e</label><input id="number" inputMode="numeric" placeholder="Ex.: 12345"/></div></div><button className="submit" type="button" disabled>Consultar nota <span>→</span></button><p className="notice">A consulta será habilitada após configurar a integração segura com a API e validar a autorização do cliente.</p></div><div className="features"><div><span className="feature-icon">⌁</span><div><b>Consulta autorizada</b><p>Respeito às regras de acesso da SEFAZ.</p></div></div><div><span className="feature-icon">↓</span><div><b>XML e DANFE</b><p>Arquivos disponíveis conforme retorno.</p></div></div></div></section><footer>Web Tech · Consulta de Notas <span>Conexão protegida por configuração de servidor</span></footer></main>}
+"use client";
+
+import { FormEvent, useRef, useState } from "react";
+
+type FiscalDocument = { nsu: string; schema: string; xml: string; fileName: string };
+type ApiResult = { ambiente: string; cStat: string; xMotivo: string; chave: string; documentos: FiscalDocument[] };
+
+export default function Home() {
+  const [key, setKey] = useState("");
+  const [certificate, setCertificate] = useState<File | null>(null);
+  const [password, setPassword] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [result, setResult] = useState<ApiResult | null>(null);
+  const fileRef = useRef<HTMLInputElement>(null);
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setError(""); setResult(null); setBusy(true);
+    try {
+      if (!certificate) throw new Error("Selecione o certificado digital A1.");
+      const data = new FormData();
+      data.append("chave", key);
+      data.append("certificado", certificate);
+      data.append("senha", password);
+      const base = (process.env.NEXT_PUBLIC_API_URL ?? "").replace(/\/$/, "");
+      if (!base) throw new Error("A API ainda não está configurada. Defina NEXT_PUBLIC_API_URL.");
+      const response = await fetch(base + "/api/nfe/consultar-chave", { method: "POST", body: data });
+      const body = await response.json().catch(() => null);
+      if (!response.ok) throw new Error(body?.erro || body?.detail || body?.title || "Não foi possível concluir a consulta.");
+      setResult(body as ApiResult);
+      setPassword("");
+      setCertificate(null);
+      if (fileRef.current) fileRef.current.value = "";
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Ocorreu um erro inesperado.");
+    } finally { setBusy(false); }
+  }
+
+  function download(doc: FiscalDocument) {
+    const blob = new Blob([doc.xml], { type: "application/xml;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url; a.download = doc.fileName || `NFe-${key}.xml`; a.click();
+    URL.revokeObjectURL(url);
+  }
+
+  return <main className="page">
+    <header className="header">
+      <a className="logo" href="#"><span className="logo-symbol">W</span><span>WEB<span className="logo-accent">TECH</span></span></a>
+      <span className="internal"><i /> FERRAMENTA INTERNA</span>
+    </header>
+    <section className="content">
+      <div className="intro">
+        <span className="overline">CONSULTA FISCAL</span>
+        <h1>Consulta de <em>NF-e</em></h1>
+        <p>Consulte documentos fiscais diretamente na SEFAZ utilizando o certificado digital A1 do cliente.</p>
+      </div>
+      <form className="card" onSubmit={submit}>
+        <div className="card-title"><div><h2>Nova consulta</h2><p>Preencha os dados para localizar o documento.</p></div><span className="number">01</span></div>
+        <label htmlFor="accessKey">Chave de acesso da NF-e</label>
+        <input id="accessKey" className="text-input key-input" inputMode="numeric" autoComplete="off" placeholder="44 dígitos da chave de acesso" value={key} maxLength={44} onChange={e => setKey(e.target.value.replace(/\D/g, "").slice(0,44))} required minLength={44} />
+        <div className="key-meta"><span>Digite os 44 números, sem espaços.</span><span>{key.length}/44</span></div>
+        <div className="field-gap">
+          <label htmlFor="certificate">Certificado digital A1</label>
+          <div className="file-control"><input ref={fileRef} id="certificate" type="file" accept=".pfx,.p12,application/x-pkcs12" onChange={e => setCertificate(e.target.files?.[0] ?? null)} required /><small>Arquivo .PFX ou .P12</small></div>
+        </div>
+        <div className="field-gap">
+          <label htmlFor="password">Senha do certificado</label>
+          <input id="password" className="text-input" type="password" autoComplete="new-password" value={password} onChange={e => setPassword(e.target.value)} placeholder="Digite a senha do certificado" required />
+        </div>
+        <div className="security-note"><span className="lock">▣</span><p>O certificado e a senha são utilizados somente durante a consulta. Não são armazenados pelo sistema.</p></div>
+        <button className="button" type="submit" disabled={busy || key.length !== 44 || !certificate || !password}>{busy ? <><span className="spinner"/> Consultando SEFAZ...</> : <>Consultar nota <span>→</span></>}</button>
+        {error && <div className="alert error" role="alert">{error}</div>}
+      </form>
+      {result && <section className="result">
+        <div className="result-head"><div><span className="overline">RETORNO DA SEFAZ</span><h2>{result.xMotivo}</h2></div><strong className={result.cStat === "138" ? "status good" : "status"}>cStat {result.cStat}</strong></div>
+        <p className="result-key">Chave: {result.chave} · Ambiente: {result.ambiente}</p>
+        {result.documentos.length ? <div className="documents">{result.documentos.map((doc, i) => <div className="document" key={doc.nsu + i}><div><b>{doc.schema || "Documento fiscal"}</b><small>NSU {doc.nsu || "—"}</small></div><button type="button" onClick={() => download(doc)}>Baixar XML ↓</button></div>)}</div> : <p className="no-doc">A SEFAZ não disponibilizou o XML completo nesta consulta. Verifique se o certificado pertence a um participante autorizado e se a manifestação do destinatário é necessária.</p>}
+        <p className="danfe-note">A geração do DANFE em PDF será implementada após validar o retorno real do XML autorizado.</p>
+      </section>}
+      <div className="footnote"><span>WEB TECH</span><span>Consulta interna · Acesso restrito à rede da equipe</span></div>
+    </section>
+  </main>;
+}
