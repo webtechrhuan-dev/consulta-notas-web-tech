@@ -43,13 +43,8 @@ app.MapPost("/api/nfe/consultar-chave", async (HttpRequest request, IConfigurati
 
         var cnpj = ExtractCnpj(certificate);
         if (cnpj is null) return Results.BadRequest(new { erro = "Não foi possível identificar o CNPJ no certificado. Utilize um certificado e-CNPJ A1." });
-        var certCnpjBase = cnpj[..8];
-        var keyCnpjBase = key.Substring(6, 8);
-        var issuerCnpjBase = key.Substring(6, 8);
-        // A consulta por chave exige que o certificado represente um ator autorizado no documento.
-        // A SEFAZ fará a validação final de legitimidade e disponibilidade do XML.
-        if (certCnpjBase != issuerCnpjBase && !config.GetValue<bool>("Sefaz:AllowDifferentCnpjForTesting"))
-            return Results.BadRequest(new { erro = "O CNPJ-base do certificado não corresponde ao emitente da chave. Use o certificado do participante autorizado na NF-e." });
+        // O CNPJ do certificado identifica o ator que consulta (emitente, destinatário,
+        // transportador ou terceiro autorizado). A SEFAZ valida o vínculo com a NF-e.
 
         var environment = config["Sefaz:Environment"]?.ToLowerInvariant() ?? "homologacao";
         var production = environment == "producao";
