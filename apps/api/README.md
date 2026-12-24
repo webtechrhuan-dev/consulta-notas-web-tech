@@ -1,19 +1,41 @@
-# API — Consulta de Notas
+# ConsultaNotas API
 
-API inicial em ASP.NET Core (.NET 10). O certificado A1 e sua senha são recebidos em memória para a chamada e não são gravados em disco, banco ou logs.
+API ASP.NET Core .NET 10 para consulta de NF-e pelo serviço nacional NFeDistribuicaoDFe.
+
+## Endpoint
+
+`POST /api/nfe/consultar-chave` — multipart/form-data:
+- `chave`: chave de acesso com 44 dígitos.
+- `certificado`: certificado A1 .PFX ou .P12.
+- `senha`: senha do certificado.
+
+O CNPJ do ator é extraído do certificado e enviado à SEFAZ. A SEFAZ valida se esse ator tem direito de acesso ao documento.
+
+## Segurança operacional
+
+- Certificado carregado com `EphemeralKeySet`, sem persistência no banco.
+- Senha não é registrada nem armazenada.
+- Limite de 2 MB para o certificado.
+- Timeout configurável.
+- Produção bloqueada por padrão.
+- CORS limitado às origens configuradas.
+- Nenhum dado fiscal é gravado.
+
+## Configuração
+
+Use `appsettings.json` e variáveis de ambiente:
+- `Sefaz__Environment=homologacao|producao`
+- `Sefaz__AllowProduction=true` somente após homologação e aprovação.
+- `Cors__Origins__0=https://dominio-do-frontend`
+- `Sefaz__TimeoutSeconds=45`
 
 ## Executar
-```bash
-dotnet run --project apps/api/ConsultaNotas.Api.csproj
+
+```powershell
+dotnet restore
+dotnet run
 ```
 
-## Endpoint de integração inicial
-`POST /api/nfe/consultar-chave` — multipart/form-data:
-- `chave`: chave de acesso com 44 dígitos
-- `cnpjInteressado`: CNPJ de 14 dígitos que consta como ator autorizado
-- `certificado`: arquivo A1 (.pfx/.p12)
-- `senha`: senha do certificado
+Health check: `GET /health`.
 
-Por padrão usa homologação. Para produção, configurar `Sefaz:Ambiente=producao` por variável de ambiente `Sefaz__Ambiente`.
-
-**Estado:** primeira chamada SOAP e autenticação mTLS implementadas como base. Ainda falta validar com certificado autorizado em homologação, interpretar cStat/xMotivo, decodificar docZip (gzip/base64), aplicar limites/rate limit, autenticação de usuários, auditoria segura e gerar DANFE PDF. Não habilitar produção antes dos testes e revisão fiscal/segurança.
+A geração de DANFE PDF ainda não está incluída. Nenhuma chamada real à SEFAZ foi executada durante a criação desta base.
