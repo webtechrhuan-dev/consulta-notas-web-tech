@@ -59,9 +59,8 @@ app.MapPost("/api/nfe/consultar-chave", async (HttpRequest request, IConfigurati
         using var handler = new HttpClientHandler { ClientCertificateOptions = ClientCertificateOption.Manual };
         handler.ClientCertificates.Add(certificate);
         using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(config.GetValue("Sefaz:TimeoutSeconds", 45)) };
-        using var content = new StringContent(requestXml, Encoding.UTF8, "application/soap+xml");
-        content.Headers.ContentType!.Parameters.Add(new System.Net.Http.Headers.NameValueHeaderValue("action",
-            "\"http://www.portalfiscal.inf.br/nfe/wsdl/NFeDistribuicaoDFe/nfeDistDFeInteresse\""));
+        using var content = new StringContent(requestXml, Encoding.UTF8, "text/xml");
+        content.Headers.Add("SOAPAction", "\"http://www.portalfiscal.inf.br/nfe/wsdl/NFeDistribuicaoDFe/nfeDistDFeInteresse\"");
         using var response = await client.PostAsync(endpointUri, content, ct);
         var responseText = await response.Content.ReadAsStringAsync(ct);
         if (!response.IsSuccessStatusCode)
@@ -140,8 +139,8 @@ static bool IsValidCnpj(string value)
 
 static string BuildSoapRequest(string tpAmb, string cnpj, string key) => $"""
 <?xml version="1.0" encoding="utf-8"?>
-<soap12:Envelope xmlns:soap12="http://www.w3.org/2003/05/soap-envelope">
-  <soap12:Body>
+<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/">
+  <soap:Body>
     <nfeDistDFeInteresse xmlns="http://www.portalfiscal.inf.br/nfe/wsdl/NFeDistribuicaoDFe">
       <nfeDadosMsg>
         <distDFeInt versao="1.01" xmlns="http://www.portalfiscal.inf.br/nfe">
@@ -152,8 +151,8 @@ static string BuildSoapRequest(string tpAmb, string cnpj, string key) => $"""
         </distDFeInt>
       </nfeDadosMsg>
     </nfeDistDFeInteresse>
-  </soap12:Body>
-</soap12:Envelope>
+  </soap:Body>
+</soap:Envelope>
 """;
 
 static (string Status, string Reason, List<object> Documents) ParseResponse(string xml)
