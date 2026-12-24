@@ -34,7 +34,7 @@ export default function Home() {
       if (fileRef.current) fileRef.current.value = "";
     } catch (e) {
       setError(e instanceof Error ? e.message : "Ocorreu um erro inesperado.");
-    } finally { setBusy(false); }
+    } finally { setPassword(""); setCertificate(null); if (fileRef.current) fileRef.current.value = ""; setBusy(false); }
   }
 
   function download(doc: FiscalDocument) {
@@ -48,7 +48,7 @@ export default function Home() {
   return <main className="page">
     <header className="header">
       <a className="logo" href="#"><span className="logo-symbol">W</span><span>WEB<span className="logo-accent">TECH</span></span></a>
-      <span className="internal"><i /> FERRAMENTA INTERNA</span>
+      <span className="internal"><i /> USO INTERNO</span>
     </header>
     <section className="content">
       <div className="intro">
@@ -63,7 +63,7 @@ export default function Home() {
         <div className="key-meta"><span>Digite os 44 números, sem espaços.</span><span>{key.length}/44</span></div>
         <div className="field-gap">
           <label htmlFor="certificate">Certificado digital A1</label>
-          <div className="file-control"><input ref={fileRef} id="certificate" type="file" accept=".pfx,.p12,application/x-pkcs12" onChange={e => setCertificate(e.target.files?.[0] ?? null)} required /><small>Arquivo .PFX ou .P12</small></div>
+          <div className="file-control"><input ref={fileRef} id="certificate" type="file" accept=".pfx,.p12,application/x-pkcs12" onChange={e => { const file = e.target.files?.[0] ?? null; if (file && file.size > 2_000_000) { setError("O certificado deve ter no máximo 2 MB."); e.target.value = ""; setCertificate(null); return; } setError(""); setCertificate(file); }} required /><small>Arquivo .PFX ou .P12</small></div>
         </div>
         <div className="field-gap">
           <label htmlFor="password">Senha do certificado</label>
@@ -79,7 +79,7 @@ export default function Home() {
         {result.documentos.length ? <div className="documents">{result.documentos.map((doc, i) => <div className="document" key={doc.nsu + i}><div><b>{doc.schema || "Documento fiscal"}</b><small>NSU {doc.nsu || "—"}</small></div><button type="button" onClick={() => download(doc)}>Baixar XML ↓</button></div>)}</div> : <p className="no-doc">A SEFAZ não disponibilizou o XML completo nesta consulta. Verifique se o certificado pertence a um participante autorizado e se a manifestação do destinatário é necessária.</p>}
         <p className="danfe-note">A geração do DANFE em PDF será implementada após validar o retorno real do XML autorizado.</p>
       </section>}
-      <div className="footnote"><span>WEB TECH</span><span>Consulta interna · Acesso restrito à rede da equipe</span></div>
+      <div className="footnote"><span>WEB TECH</span><span>Uso interno da equipe Web Tech</span></div>
     </section>
   </main>;
 }
