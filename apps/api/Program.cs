@@ -5,6 +5,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Xml;
 using System.Xml.Linq;
+using Microsoft.AspNetCore.Mvc;
 
 var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddCors(options => options.AddDefaultPolicy(policy =>
@@ -94,7 +95,8 @@ app.MapPost("/api/nfe/consultar-chave", async (HttpRequest request, IConfigurati
     {
         return Results.Problem(title: "A SEFAZ retornou um documento compactado inválido.", statusCode: 502);
     }
-}).DisableAntiforgery();
+}).DisableAntiforgery()
+  .WithMetadata(new RequestSizeLimitAttribute(2_100_000), new RequestFormLimitsAttribute { MultipartBodyLengthLimit = 2_100_000 });
 
 app.Run();
 
@@ -112,11 +114,12 @@ static bool IsValidAccessKey(string key)
 
 static string? ExtractCnpj(X509Certificate2 certificate)
 {
+    // Certificados e-CNPJ podem apresentar o identificador com pontuação.
     var subject = certificate.Subject;
-    var matches = Regex.Matches(subject, @"(?<!\d)\d{14}(?!\d)");
-    foreach (Match match in matches)
+    var candidates = Regex.Matches(subject, @"(?<!\d)(?:\d[./\s-]?){14}(?!\d)");
+    foreach (Match match in candidates)
     {
-        var digits = match.Value;
+        var digits = Digits(match.Value);
         if (IsValidCnpj(digits)) return digits;
     }
     return null;
