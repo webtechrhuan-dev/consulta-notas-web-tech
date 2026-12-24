@@ -1,11 +1,17 @@
-using System.Net.Http.Headers;
+using System.IO.Compression;
+using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
+using System.Text.RegularExpressions;
+using System.Xml;
 using System.Xml.Linq;
 
 var builder = WebApplication.CreateBuilder(args);
-builder.Services.AddEndpointsApiExplorer();
-builder.Services.AddCors(o => o.AddDefaultPolicy(p => p.WithOrigins(builder.Configuration["Web:Origin"] ?? "http://localhost:3000").AllowAnyHeader().AllowAnyMethod()));
+builder.Services.AddCors(options => options.AddDefaultPolicy(policy =>
+{
+    var origins = builder.Configuration.GetSection("Cors:Origins").Get<string[]>() ?? ["http://localhost:3000"];
+    policy.WithOrigins(origins).AllowAnyHeader().AllowAnyMethod();
+}));
 builder.Services.AddHealthChecks();
 var app = builder.Build();
 app.UseCors();
@@ -13,53 +19,163 @@ app.MapHealthChecks("/health");
 
 app.MapPost("/api/nfe/consultar-chave", async (HttpRequest request, IConfiguration config, CancellationToken ct) =>
 {
-    if (!request.HasFormContentType) return Results.BadRequest(new { erro = "Envie multipart/form-data com chave, certificado e senha." });
+    if (!request.HasFormContentType) return Results.BadRequest(new { erro = "Envie os dados como multipart/form-data." });
     var form = await request.ReadFormAsync(ct);
-    var key = new string((form["chave"].ToString()).Where(char.IsDigit).ToArray());
-    if (key.Length != 44) return Results.BadRequest(new { erro = "A chave de acesso deve conter 44 dígitos." });
-    var certFile = form.Files.GetFile("certificado");
+    var key = Digits(form["chave"]);
+    if (!IsValidAccessKey(key)) return Results.BadRequest(new { erro = "A chave de acesso deve conter 44 dígitos válidos." });
+    var file = form.Files.GetFile("certificado");
     var password = form["senha"].ToString();
-    if (certFile is null || certFile.Length == 0 || string.IsNullOrEmpty(password))
-        return Results.BadRequest(new { erro = "Certificado A1 e senha são obrigatórios." });
-    if (certFile.Length > 2_000_000) return Results.BadRequest(new { erro = "Certificado excede o limite de 2 MB." });
+    if (file is null || file.Length == 0 || file.Length > 2_000_000)
+        return Results.BadRequest(new { erro = "Selecione um certificado A1 válido de até 2 MB." });
+    if (!Path.GetExtension(file.FileName).Equals(".pfx", StringComparison.OrdinalIgnoreCase) &&
+        !Path.GetExtension(file.FileName).Equals(".p12", StringComparison.OrdinalIgnoreCase))
+        return Results.BadRequest(new { erro = "O certificado deve estar no formato .PFX ou .P12." });
+    if (string.IsNullOrWhiteSpace(password)) return Results.BadRequest(new { erro = "Informe a senha do certificado." });
 
     try
     {
         await using var stream = new MemoryStream();
-        await certFile.CopyToAsync(stream, ct);
-        using var cert = new X509Certificate2(stream.ToArray(), password, X509KeyStorageFlags.EphemeralKeySet);
-        if (!cert.HasPrivateKey) return Results.BadRequest(new { erro = "O certificado não possui chave privada." });
+        await file.CopyToAsync(stream, ct);
+        using var certificate = X509CertificateLoader.LoadPkcs12(stream.ToArray(), password, X509KeyStorageFlags.EphemeralKeySet);
+        if (!certificate.HasPrivateKey) return Results.BadRequest(new { erro = "O certificado não contém chave privada." });
+        if (certificate.NotBefore.ToUniversalTime() > DateTime.UtcNow || certificate.NotAfter.ToUniversalTime() <= DateTime.UtcNow)
+            return Results.BadRequest(new { erro = "O certificado está fora do período de validade." });
 
-        var env = config["Sefaz:Ambiente"] == "producao" ? "producao" : "homologacao";
-        var endpoint = env == "producao"
-            ? "https://www1.nfe.fazenda.gov.br/NFeDistribuicaoDFe/NFeDistribuicaoDFe.asmx"
-            : "https://hom.nfe.fazenda.gov.br/NFeDistribuicaoDFe/NFeDistribuicaoDFe.asmx";
+        var cnpj = ExtractCnpj(certificate);
+        if (cnpj is null) return Results.BadRequest(new { erro = "Não foi possível identificar o CNPJ no certificado. Utilize um certificado e-CNPJ A1." });
+        var certCnpjBase = cnpj[..8];
+        var keyCnpjBase = key.Substring(6, 8);
+        var issuerCnpjBase = key.Substring(6, 8);
+        // A consulta por chave exige que o certificado represente um ator autorizado no documento.
+        // A SEFAZ fará a validação final de legitimidade e disponibilidade do XML.
+        if (certCnpjBase != issuerCnpjBase && !config.GetValue<bool>("Sefaz:AllowDifferentCnpjForTesting"))
+            return Results.BadRequest(new { erro = "O CNPJ-base do certificado não corresponde ao emitente da chave. Use o certificado do participante autorizado na NF-e." });
 
-        var cnpj = new string((form["cnpjInteressado"].ToString()).Where(char.IsDigit).ToArray());
-        if (cnpj.Length != 14) return Results.BadRequest(new { erro = "Informe o CNPJ do interessado com 14 dígitos." });
-        var soap = $@"<?xml version=""1.0"" encoding=""utf-8""?>
-<soap12:Envelope xmlns:xsi=""http://www.w3.org/2001/XMLSchema-instance"" xmlns:xsd=""http://www.w3.org/2001/XMLSchema"" xmlns:soap12=""http://www.w3.org/2003/05/soap-envelope"">
- <soap12:Body><nfeDistDFeInteresse xmlns=""http://www.portalfiscal.inf.br/nfe/wsdl/NFeDistribuicaoDFe"">
-  <nfeDadosMsg><distDFeInt versao=""1.01"" xmlns=""http://www.portalfiscal.inf.br/nfe""><tpAmb>{(env == "producao" ? "1" : "2")}</tpAmb><cUFAutor>91</cUFAutor><CNPJ>{cnpj}</CNPJ><consChNFe><chNFe>{key}</chNFe></consChNFe></distDFeInt></nfeDadosMsg>
- </nfeDistDFeInteresse></soap12:Body>
-</soap12:Envelope>";
+        var environment = config["Sefaz:Environment"]?.ToLowerInvariant() ?? "homologacao";
+        var production = environment == "producao";
+        if (production && !config.GetValue<bool>("Sefaz:AllowProduction"))
+            return Results.Problem(title: "Ambiente de produção bloqueado.", detail: "A produção só pode ser habilitada após testes e configuração explícita.", statusCode: 403);
+        var endpoint = config[$"Sefaz:Endpoints:{(production ? "Production" : "Homologation")}"];
+        if (!Uri.TryCreate(endpoint, UriKind.Absolute, out var endpointUri) || endpointUri.Scheme != Uri.UriSchemeHttps)
+            return Results.Problem(title: "Endpoint da SEFAZ não configurado corretamente.", statusCode: 503);
 
-        using var handler = new HttpClientHandler();
-        handler.ClientCertificates.Add(cert);
-        handler.ClientCertificateOptions = ClientCertificateOption.Manual;
-        using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(45) };
-        using var content = new StringContent(soap, Encoding.UTF8, "application/soap+xml");
-        content.Headers.ContentType!.Parameters.Add(new NameValueHeaderValue("action", "\"http://www.portalfiscal.inf.br/nfe/wsdl/NFeDistribuicaoDFe/nfeDistDFeInteresse\""));
-        using var response = await client.PostAsync(endpoint, content, ct);
-        var xml = await response.Content.ReadAsStringAsync(ct);
+        var requestXml = BuildSoapRequest(production ? "1" : "2", cnpj, key);
+        using var handler = new HttpClientHandler { ClientCertificateOptions = ClientCertificateOption.Manual };
+        handler.ClientCertificates.Add(certificate);
+        using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(config.GetValue("Sefaz:TimeoutSeconds", 45)) };
+        using var content = new StringContent(requestXml, Encoding.UTF8, "application/soap+xml");
+        content.Headers.ContentType!.Parameters.Add(new System.Net.Http.Headers.NameValueHeaderValue("action",
+            "\"http://www.portalfiscal.inf.br/nfe/wsdl/NFeDistribuicaoDFe/nfeDistDFeInteresse\""));
+        using var response = await client.PostAsync(endpointUri, content, ct);
+        var responseText = await response.Content.ReadAsStringAsync(ct);
         if (!response.IsSuccessStatusCode)
-            return Results.Problem(title: "Falha na comunicação com a SEFAZ", detail: $"HTTP {(int)response.StatusCode}. O conteúdo retornado foi ocultado por segurança.", statusCode: 502);
-        // O XML retornado pode conter dados fiscais; não registrar em logs.
-        return Results.Content(xml, "application/xml", Encoding.UTF8);
+            return Results.Problem(title: "A SEFAZ recusou a comunicação.", detail: $"HTTP {(int)response.StatusCode}.", statusCode: 502);
+        var parsed = ParseResponse(responseText);
+        return Results.Ok(new {
+            ambiente = production ? "producao" : "homologacao",
+            chave = key,
+            cStat = parsed.Status,
+            xMotivo = parsed.Reason,
+            documentos = parsed.Documents
+        });
     }
-    catch (CryptographicException) { return Results.BadRequest(new { erro = "Não foi possível abrir o certificado. Confira o arquivo e a senha." }); }
-    catch (TaskCanceledException) { return Results.Problem(title: "Tempo limite da SEFAZ excedido.", statusCode: 504); }
-    catch (HttpRequestException) { return Results.Problem(title: "Não foi possível conectar ao serviço da SEFAZ.", statusCode: 502); }
-});
+    catch (CryptographicException)
+    {
+        return Results.BadRequest(new { erro = "Não foi possível abrir o certificado. Confira o arquivo e a senha." });
+    }
+    catch (TaskCanceledException) when (!ct.IsCancellationRequested)
+    {
+        return Results.Problem(title: "Tempo limite da comunicação com a SEFAZ excedido.", statusCode: 504);
+    }
+    catch (HttpRequestException)
+    {
+        return Results.Problem(title: "Não foi possível estabelecer conexão com a SEFAZ.", statusCode: 502);
+    }
+    catch (XmlException)
+    {
+        return Results.Problem(title: "A SEFAZ retornou uma resposta XML inválida.", statusCode: 502);
+    }
+    catch (InvalidDataException)
+    {
+        return Results.Problem(title: "A SEFAZ retornou um documento compactado inválido.", statusCode: 502);
+    }
+}).DisableAntiforgery();
 
 app.Run();
+
+static string Digits(string? value) => new((value ?? "").Where(char.IsDigit).ToArray());
+
+static bool IsValidAccessKey(string key)
+{
+    if (!Regex.IsMatch(key, @"^\d{44}$")) return false;
+    var sum = 0; var weight = 2;
+    for (var i = 42; i >= 0; i--) { sum += (key[i] - '0') * weight; weight = weight == 9 ? 2 : weight + 1; }
+    var remainder = sum % 11;
+    var check = remainder is 0 or 1 ? 0 : 11 - remainder;
+    return key[43] - '0' == check;
+}
+
+static string? ExtractCnpj(X509Certificate2 certificate)
+{
+    var subject = certificate.Subject;
+    var matches = Regex.Matches(subject, @"(?<!\d)\d{14}(?!\d)");
+    foreach (Match match in matches)
+    {
+        var digits = match.Value;
+        if (IsValidCnpj(digits)) return digits;
+    }
+    return null;
+}
+
+static bool IsValidCnpj(string value)
+{
+    if (value.Length != 14 || value.Distinct().Count() == 1) return false;
+    static int Digit(string text, int[] weights)
+    {
+        var sum = text.Select((c, i) => (c - '0') * weights[i]).Sum();
+        var r = sum % 11; return r < 2 ? 0 : 11 - r;
+    }
+    int[] first = [5,4,3,2,9,8,7,6,5,4,3,2];
+    int[] second = [6,5,4,3,2,9,8,7,6,5,4,3,2];
+    return value[12] - '0' == Digit(value[..12], first) && value[13] - '0' == Digit(value[..13], second);
+}
+
+static string BuildSoapRequest(string tpAmb, string cnpj, string key) => $"""
+<?xml version="1.0" encoding="utf-8"?>
+<soap12:Envelope xmlns:soap12="http://www.w3.org/2003/05/soap-envelope">
+  <soap12:Body>
+    <nfeDistDFeInteresse xmlns="http://www.portalfiscal.inf.br/nfe/wsdl/NFeDistribuicaoDFe">
+      <nfeDadosMsg>
+        <distDFeInt versao="1.01" xmlns="http://www.portalfiscal.inf.br/nfe">
+          <tpAmb>{tpAmb}</tpAmb>
+          <cUFAutor>91</cUFAutor>
+          <CNPJ>{cnpj}</CNPJ>
+          <consChNFe><chNFe>{key}</chNFe></consChNFe>
+        </distDFeInt>
+      </nfeDadosMsg>
+    </nfeDistDFeInteresse>
+  </soap12:Body>
+</soap12:Envelope>
+""";
+
+static (string Status, string Reason, List<object> Documents) ParseResponse(string xml)
+{
+    var document = XDocument.Parse(xml);
+    var status = document.Descendants().FirstOrDefault(x => x.Name.LocalName == "cStat")?.Value ?? "000";
+    var reason = document.Descendants().FirstOrDefault(x => x.Name.LocalName == "xMotivo")?.Value ?? "Retorno sem motivo informado.";
+    var documents = new List<object>();
+    foreach (var item in document.Descendants().Where(x => x.Name.LocalName == "docZip"))
+    {
+        var compressed = Convert.FromBase64String(item.Value.Trim());
+        using var input = new MemoryStream(compressed);
+        using var gzip = new GZipStream(input, CompressionMode.Decompress);
+        using var output = new MemoryStream();
+        gzip.CopyTo(output);
+        var fiscalXml = Encoding.UTF8.GetString(output.ToArray());
+        XDocument.Parse(fiscalXml);
+        var nsu = item.Attribute("NSU")?.Value ?? "documento";
+        var schema = item.Attribute("schema")?.Value ?? "documento";
+        documents.Add(new { nsu, schema, xml = fiscalXml, fileName = $"NFe-{nsu}.xml" });
+    }
+    return (status, reason, documents);
+}
