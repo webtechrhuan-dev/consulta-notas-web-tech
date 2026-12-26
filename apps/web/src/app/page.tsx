@@ -47,13 +47,6 @@ export default function Home() {
       if (!API) throw new Error("API não configurada. Defina NEXT_PUBLIC_API_URL.");
       if (cnpj.length !== 14) throw new Error("Informe o CNPJ do certificado com 14 dígitos.");
       if (!certificate || !password) throw new Error("Selecione o certificado A1 e informe a senha.");
-      const cooldownKey = "consultaNotas:cooldown:" + cnpj;
-      const blockedUntil = Number(localStorage.getItem(cooldownKey) ?? "0");
-      if (blockedUntil > Date.now()) {
-        const minutes = Math.ceil((blockedUntil - Date.now()) / 60000);
-        throw new Error(`A SEFAZ bloqueou temporariamente as consultas deste CNPJ. Aguarde mais ${minutes} minuto(s) antes de tentar novamente.`);
-      }
-      localStorage.removeItem(cooldownKey);
       const data = new FormData();
       data.append("cnpj", cnpj);
       data.append("certificado", certificate);
