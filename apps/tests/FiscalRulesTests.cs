@@ -56,3 +56,40 @@ public class FiscalRulesTests
         Assert.True(FiscalRules.IsAuthorizedNfeXml(authorized));
     }
 }
+
+public class DistributionNsuPolicyTests
+{
+    [Theory]
+    [InlineData("137", "000000000000010", "000000000000020", true)]
+    [InlineData("138", "000000000000019", "000000000000020", true)]
+    [InlineData("138", "000000000000020", "000000000000020", true)]
+    [InlineData("656", "000000000000020", "000000000000020", false)]
+    [InlineData("138", "000000000000021", "000000000000020", false)]
+    [InlineData("138", "invalid", "000000000000020", false)]
+    public void ShouldPersistOnlyValidSequentialNsuForDocumentStatuses(
+        string status, string ultNsu, string maxNsu, bool expected)
+    {
+        Assert.Equal(expected, DistributionNsuPolicy.ShouldPersistNsu(status, ultNsu, maxNsu));
+    }
+
+    [Theory]
+    [InlineData("137", "000000000000010", "000000000000020", true)]
+    [InlineData("656", "000000000000020", "000000000000020", true)]
+    [InlineData("138", "000000000000020", "000000000000020", true)]
+    [InlineData("138", "000000000000019", "000000000000020", false)]
+    [InlineData("138", "invalid", "000000000000020", false)]
+    [InlineData("999", "000000000000020", "000000000000020", false)]
+    public void CooldownFollowsSefazDistributionRules(
+        string status, string ultNsu, string maxNsu, bool expected)
+    {
+        Assert.Equal(expected, DistributionNsuPolicy.RequiresOneHourCooldown(status, ultNsu, maxNsu));
+    }
+
+    [Fact]
+    public void NsuComparison_IsLexicographicAndRequiresExactly15Digits()
+    {
+        Assert.True(DistributionNsuPolicy.IsValidNsuPair("000000000000099", "000000000000100"));
+        Assert.False(DistributionNsuPolicy.IsValidNsuPair("000000000000100", "000000000000099"));
+        Assert.False(DistributionNsuPolicy.IsValidNsuPair("100", "000000000000100"));
+    }
+}
