@@ -41,6 +41,7 @@ export default function Home() {
       const saved = localStorage.getItem("consultaNotas:ultNSU:" + cnpj) ?? "000000000000000";
       const data = new FormData();
       data.append("ultNSU", saved);
+      data.append("cnpj", cnpj);
       data.append("certificado", certificate);
       data.append("senha", password);
       const response = await fetch(API + "/api/nfe/distribuir", { method: "POST", body: data });
@@ -49,9 +50,10 @@ export default function Home() {
       const result = body as DistributionResult;
       if (digits(result.cnpj) !== cnpj) throw new Error("O CNPJ informado não corresponde ao certificado selecionado.");
       setDistribution(result);
-      if (/^\d{15}$/.test(result.ultNSU)) localStorage.setItem("consultaNotas:ultNSU:" + cnpj, result.ultNSU);
       setPassword("");
       if (result.cStat === "656") throw new Error("A SEFAZ aplicou bloqueio por consumo indevido. Aguarde o prazo informado pela SEFAZ antes de consultar novamente.");
+      if ((result.cStat === "137" || result.cStat === "138") && /^\d{15}$/.test(result.ultNSU))
+        localStorage.setItem("consultaNotas:ultNSU:" + cnpj, result.ultNSU);
     } catch (e) { setError(e instanceof Error ? e.message : "Erro inesperado na consulta."); }
     finally { setPassword(""); setCertificate(null); if (fileRef.current) fileRef.current.value = ""; setBusy(false); }
   }
