@@ -175,7 +175,8 @@ app.MapPost("/api/nfe/consultar-situacao", async (HttpRequest request, IConfigur
         using var handler = new HttpClientHandler { ClientCertificateOptions = ClientCertificateOption.Manual };
         handler.ClientCertificates.Add(certificate);
         using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(config.GetValue("Sefaz:TimeoutSeconds", 45)) };
-        using var content = new StringContent(soap, Encoding.UTF8, "application/soap+xml");
+        using var content = new StringContent(soap, Encoding.UTF8);
+        content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/soap+xml");
         content.Headers.ContentType!.Parameters.Add(new System.Net.Http.Headers.NameValueHeaderValue("action", "\"http://www.portalfiscal.inf.br/nfe/wsdl/NFeConsultaProtocolo4/nfeConsultaNF\""));
         using var response = await client.PostAsync(endpointUri, content, ct);
         var responseText = await ReadLimitedAsync(response.Content, 10_000_000, ct);
@@ -231,7 +232,8 @@ app.MapPost("/api/nfe/distribuir", async (HttpRequest request, IConfiguration co
         using var handler = new HttpClientHandler { ClientCertificateOptions = ClientCertificateOption.Manual };
         handler.ClientCertificates.Add(certificate);
         using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(config.GetValue("Sefaz:TimeoutSeconds", 45)) };
-        using var content = new StringContent(soap, Encoding.UTF8, "text/xml");
+        using var content = new StringContent(soap, Encoding.UTF8);
+        content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("text/xml");
         content.Headers.Add("SOAPAction", "\"http://www.portalfiscal.inf.br/nfe/wsdl/NFeDistribuicaoDFe/nfeDistDFeInteresse\"");
         using var response = await client.PostAsync(endpointUri, content, ct);
         var responseText = await ReadLimitedAsync(response.Content, 20_000_000, ct);
@@ -291,6 +293,52 @@ static string BuildSoapRequest(string tpAmb, string cnpj, string key) => $"""
   </soap:Body>
 </soap:Envelope>
 """;
+
+
+static string BuildProtocolSoapRequest(string tpAmb, string key) => $"""
+<?xml version="1.0" encoding="UTF-8"?>
+<soap12:Envelope xmlns:soap12="http://www.w3.org/2003/05/soap-envelope">
+  <soap12:Body>
+    <nfeConsultaNF xmlns="http://www.portalfiscal.inf.br/nfe/wsdl/NFeConsultaProtocolo4">
+      <nfeDadosMsg>
+        <consSitNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00">
+          <tpAmb>{tpAmb}</tpAmb>
+          <xServ>CONSULTAR</xServ>
+          <chNFe>{key}</chNFe>
+        </consSitNFe>
+      </nfeDadosMsg>
+    </nfeConsultaNF>
+  </soap12:Body>
+</soap12:Envelope>
+""";
+
+static string BuildDistributionSoapRequest(string tpAmb, string cnpj, string ultNSU) => $"""
+<?xml version="1.0" encoding="UTF-8"?>
+<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <soap:Body>
+    <nfeDistDFeInteresse xmlns="http://www.portalfiscal.inf.br/nfe/wsdl/NFeDistribuicaoDFe">
+      <nfeDadosMsg xmlns="http://www.portalfiscal.inf.br/nfe/wsdl/NFeDistribuicaoDFe">
+        <distDFeInt xmlns="http://www.portalfiscal.inf.br/nfe" versao="1.01">
+          <tpAmb>{tpAmb}</tpAmb>
+          <CNPJ>{cnpj}</CNPJ>
+          <distNSU><ultNSU>{ultNSU}</ultNSU></distNSU>
+        </distDFeInt>
+      </nfeDadosMsg>
+    </nfeDistDFeInteresse>
+  </soap:Body>
+</soap:Envelope>
+""";
+
+static (string Status, string Reason, string UltNSU, string MaxNSU, List<object> Documents) ParseDistributionResponse(string xml)
+{
+    var document = ParseXmlSafely(xml);
+    var status = document.Descendants().FirstOrDefault(x => x.Name.LocalName == "cStat")?.Value ?? "000";
+    var reason = document.Descendants().FirstOrDefault(x => x.Name.LocalName == "xMotivo")?.Value ?? "Retorno sem motivo informado.";
+    var ultNSU = document.Descendants().FirstOrDefault(x => x.Name.LocalName == "ultNSU")?.Value ?? "000000000000000";
+    var maxNSU = document.Descendants().FirstOrDefault(x => x.Name.LocalName == "maxNSU")?.Value ?? "000000000000000";
+    var parsed = ParseResponse(xml);
+    return (status, reason, ultNSU, maxNSU, parsed.Documents);
+}
 
 static async Task<string> ReadLimitedAsync(HttpContent content, int maxBytes, CancellationToken ct)
 {
