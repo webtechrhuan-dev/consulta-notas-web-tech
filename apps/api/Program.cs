@@ -137,16 +137,19 @@ static string? ExtractCnpj(X509Certificate2 certificate)
 static bool IsValidCnpj(string value) => FiscalRules.IsValidCnpj(value);
 
 static string BuildSoapRequest(string tpAmb, string cnpj, string key) => $"""
-<?xml version="1.0" encoding="utf-8"?>
-<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/">
+<?xml version="1.0" encoding="UTF-8"?>
+<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"
+               xmlns:xsd="http://www.w3.org/2001/XMLSchema"
+               xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
   <soap:Body>
     <nfeDistDFeInteresse xmlns="http://www.portalfiscal.inf.br/nfe/wsdl/NFeDistribuicaoDFe">
-      <nfeDadosMsg>
-        <distDFeInt versao="1.01" xmlns="http://www.portalfiscal.inf.br/nfe">
+      <nfeDadosMsg xmlns="http://www.portalfiscal.inf.br/nfe/wsdl/NFeDistribuicaoDFe">
+        <distDFeInt xmlns="http://www.portalfiscal.inf.br/nfe" versao="1.01">
           <tpAmb>{tpAmb}</tpAmb>
-          <cUFAutor>91</cUFAutor>
           <CNPJ>{cnpj}</CNPJ>
-          <consChNFe><chNFe>{key}</chNFe></consChNFe>
+          <consChNFe>
+            <chNFe>{key}</chNFe>
+          </consChNFe>
         </distDFeInt>
       </nfeDadosMsg>
     </nfeDistDFeInteresse>
