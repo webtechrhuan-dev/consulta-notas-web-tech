@@ -8,4 +8,7 @@
     <Compile Remove="Data/**/*.cs" />
     <Compile Remove="Security/**/*.cs" />
   </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="NFEDanfe" Version="2.3.6" />
+  </ItemGroup>
 </Project>
