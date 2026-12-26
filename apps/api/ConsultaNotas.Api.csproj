@@ -10,6 +10,7 @@
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="NFEDanfe" Version="2.3.6" />
+    <PackageReference Include="System.Security.Cryptography.Pkcs" Version="10.0.13" />
   </ItemGroup>
   <ItemGroup>
     <Compile Remove="$(NuGetPackageRoot)nfedanfe/2.3.6/contentFiles/any/any/fonts/**/*.ttf" />
