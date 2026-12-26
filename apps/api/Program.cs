@@ -116,6 +116,62 @@ app.MapPost("/api/nfe/consultar-chave", async (HttpRequest request, IConfigurati
 .RequireRateLimiting("sefaz")
 .WithMetadata(new RequestSizeLimitAttribute(2_100_000), new RequestFormLimitsAttribute { MultipartBodyLengthLimit = 2_100_000 });
 
+
+app.MapPost("/api/nfe/distribuir", async (HttpRequest request, IConfiguration config, CancellationToken ct) =>
+{
+    if (!request.HasFormContentType) return Results.BadRequest(new { erro = "Envie os dados como multipart/form-data." });
+    var form = await request.ReadFormAsync(ct);
+    var ultNSO = Digits(form["ultNSU"].ToString());
+    if (ultNSO.Length != 15) return Results.BadRequest(new { erro = "O NSU deve conter 15 dígitos." });
+    var file = form.Files.GetFile("certificado");
+    var password = form["senha"].ToString();
+    if (file is null || file.Length == 0 || file.Length > 2_000_000)
+        return Results.BadRequest(new { erro = "Selecione um certificado A1 válido de até 2 MB." });
+    if (!Path.GetExtension(file.FileName).Equals(".pfx", StringComparison.OrdinalIgnoreCase) &&
+        !Path.GetExtension(file.FileName).Equals(".p12", StringComparison.OrdinalIgnoreCase))
+        return Results.BadRequest(new { erro = "O certificado deve estar no formato .PFX ou .P12." });
+    if (string.IsNullOrWhiteSpace(password)) return Results.BadRequest(new { erro = "Informe a senha do certificado." });
+
+    try
+    {
+        await using var stream = new MemoryStream();
+        await file.CopyToAsync(stream, ct);
+        using var certificate = X509CertificateLoader.LoadPkcs12(stream.ToArray(), password, X509KeyStorageFlags.EphemeralKeySet);
+        if (!certificate.HasPrivateKey) return Results.BadRequest(new { erro = "O certificado não contém chave privada." });
+        if (certificate.NotBefore.ToUniversalTime() > DateTime.UtcNow || certificate.NotAfter.ToUniversalTime() <= DateTime.UtcNow)
+            return Results.BadRequest(new { erro = "O certificado está fora do período de validade." });
+        var cnpj = ExtractCnpj(certificate);
+        if (cnpj is null) return Results.BadRequest(new { erro = "Não foi possível identificar o CNPJ no certificado e-CNPJ." });
+        var production = (config["Sefaz:Environment"] ?? "homologacao").Equals("producao", StringComparison.OrdinalIgnoreCase);
+        if (production && !config.GetValue<bool>("Sefaz:AllowProduction"))
+            return Results.Problem(title: "Ambiente de produção bloqueado.", statusCode: 403);
+        var endpoint = config[$"Sefaz:Endpoints:{(production ? "Production" : "Homologation")}"];
+        if (!Uri.TryCreate(endpoint, UriKind.Absolute, out var endpointUri) || endpointUri.Scheme != Uri.UriSchemeHttps)
+            return Results.Problem(title: "Endpoint da distribuição DF-e não configurado.", statusCode: 503);
+        var soap = BuildDistributionSoapRequest(production ? "1" : "2", cnpj, ultNSO);
+        using var handler = new HttpClientHandler { ClientCertificateOptions = ClientCertificateOption.Manual };
+        handler.ClientCertificates.Add(certificate);
+        using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(config.GetValue("Sefaz:TimeoutSeconds", 45)) };
+        using var content = new StringContent(soap, Encoding.UTF8, "text/xml");
+        content.Headers.Add("SOAPAction", "\"http://www.portalfiscal.inf.br/nfe/wsdl/NFeDistribuicaoDFe/nfeDistDFeInteresse\"");
+        using var response = await client.PostAsync(endpointUri, content, ct);
+        var responseText = await ReadLimitedAsync(response.Content, 20_000_000, ct);
+        if (!response.IsSuccessStatusCode)
+            return Results.Problem(title: "A SEFAZ recusou a comunicação de distribuição.", detail: $"HTTP {(int)response.StatusCode}.", statusCode: 502);
+        var parsed = ParseDistributionResponse(responseText);
+        return Results.Ok(new { ambiente = production ? "producao" : "homologacao", cnpj, cStat = parsed.Status, xMotivo = parsed.Reason, ultNSU = parsed.UltNSU, maxNSU = parsed.MaxNSU, documentos = parsed.Documents });
+    }
+    catch (CryptographicException) { return Results.BadRequest(new { erro = "Não foi possível abrir o certificado. Confira o arquivo e a senha." }); }
+    catch (TaskCanceledException) when (!ct.IsCancellationRequested) { return Results.Problem(title: "Tempo limite da comunicação com a SEFAZ excedido.", statusCode: 504); }
+    catch (HttpRequestException) { return Results.Problem(title: "Não foi possível estabelecer conexão com a SEFAZ.", statusCode: 502); }
+    catch (XmlException) { return Results.Problem(title: "A SEFAZ retornou uma resposta XML inválida.", statusCode: 502); }
+    catch (InvalidDataException) { return Results.Problem(title: "A SEFAZ retornou um documento compactado inválido ou acima do limite.", statusCode: 502); }
+    catch (InvalidOperationException) { return Results.Problem(title: "A resposta da SEFAZ excedeu os limites de processamento.", statusCode: 502); }
+})
+.DisableAntiforgery()
+.RequireRateLimiting("sefaz")
+.WithMetadata(new RequestSizeLimitAttribute(2_100_000), new RequestFormLimitsAttribute { MultipartBodyLengthLimit = 2_100_000 });
+
 app.Run();
 
 static string Digits(string? value) => FiscalRules.Digits(value);
