@@ -393,6 +393,35 @@ app.MapPost("/api/nfe/distribuir", async (HttpRequest request, IConfiguration co
 .WithMetadata(new RequestSizeLimitAttribute(2_100_000), new RequestFormLimitsAttribute { MultipartBodyLengthLimit = 2_100_000 });
 app.Run();
 
+static string? NormalizePostgresConnectionString(string? value)
+{
+    if (string.IsNullOrWhiteSpace(value)) return null;
+
+    if (!Uri.TryCreate(value, UriKind.Absolute, out var uri) ||
+        (uri.Scheme != "postgres" && uri.Scheme != "postgresql"))
+        return value;
+
+    var credentials = uri.UserInfo.Split(':', 2);
+    if (credentials.Length != 2)
+        throw new ArgumentException("A URI do PostgreSQL não contém credenciais válidas.");
+
+    var database = Uri.UnescapeDataString(uri.AbsolutePath.Trim('/'));
+    if (string.IsNullOrWhiteSpace(database))
+        throw new ArgumentException("A URI do PostgreSQL não informa o banco de dados.");
+
+    var builder = new NpgsqlConnectionStringBuilder
+    {
+        Host = uri.Host,
+        Port = uri.IsDefaultPort ? 5432 : uri.Port,
+        Username = Uri.UnescapeDataString(credentials[0]),
+        Password = Uri.UnescapeDataString(credentials[1]),
+        Database = database,
+        SslMode = SslMode.Require
+    };
+
+    return builder.ConnectionString;
+}
+
 static string Digits(string? value) => FiscalRules.Digits(value);
 
 static bool IsValidAccessKey(string key) => FiscalRules.IsValidAccessKey(key);
