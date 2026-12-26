@@ -10,7 +10,7 @@ public static class FiscalRules
 
     public static bool IsValidAccessKey(string key)
     {
-        if (!Regex.IsMatch(key, @"^\\d{44}$")) return false;
+        if (!Regex.IsMatch(key, @"^\d{44}$")) return false;
         var sum = 0; var weight = 2;
         for (var i = 42; i >= 0; i--)
         {
@@ -24,7 +24,7 @@ public static class FiscalRules
 
     public static bool IsValidCnpj(string value)
     {
-        if (!Regex.IsMatch(value, @"^\\d{14}$") || value.Distinct().Count() == 1) return false;
+        if (!Regex.IsMatch(value, @"^\d{14}$") || value.Distinct().Count() == 1) return false;
         static int Digit(string text, int[] weights)
         {
             var sum = text.Select((c, i) => (c - '0') * weights[i]).Sum();
