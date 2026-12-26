@@ -14,6 +14,7 @@ jobs:
           dotnet-version: 10.0.x
       - run: dotnet restore apps/api/ConsultaNotas.Api.csproj
       - run: dotnet build apps/api/ConsultaNotas.Api.csproj --no-restore
+      - run: dotnet test apps/tests/ConsultaNotas.Tests.csproj
   web:
     runs-on: ubuntu-latest
     steps:
