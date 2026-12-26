@@ -202,7 +202,9 @@ app.MapPost("/api/nfe/distribuir", async (HttpRequest request, IConfiguration co
     if (!request.HasFormContentType) return Results.BadRequest(new { erro = "Envie os dados como multipart/form-data." });
     var form = await request.ReadFormAsync(ct);
     var ultNSO = Digits(form["ultNSU"].ToString());
+    var expectedCnpj = Digits(form["cnpj"].ToString());
     if (ultNSO.Length != 15) return Results.BadRequest(new { erro = "O NSU deve conter 15 dígitos." });
+    if (!IsValidCnpj(expectedCnpj)) return Results.BadRequest(new { erro = "Informe um CNPJ válido para recuperar o NSU correspondente." });
     var file = form.Files.GetFile("certificado");
     var password = form["senha"].ToString();
     if (file is null || file.Length == 0 || file.Length > 2_000_000)
@@ -222,6 +224,8 @@ app.MapPost("/api/nfe/distribuir", async (HttpRequest request, IConfiguration co
             return Results.BadRequest(new { erro = "O certificado está fora do período de validade." });
         var cnpj = ExtractCnpj(certificate);
         if (cnpj is null) return Results.BadRequest(new { erro = "Não foi possível identificar o CNPJ no certificado e-CNPJ." });
+        if (!string.Equals(cnpj, expectedCnpj, StringComparison.Ordinal))
+            return Results.BadRequest(new { erro = "O CNPJ informado não corresponde ao certificado selecionado. O NSU não foi consultado." });
         var production = (config["Sefaz:Environment"] ?? "homologacao").Equals("producao", StringComparison.OrdinalIgnoreCase);
         if (production && !config.GetValue<bool>("Sefaz:AllowProduction"))
             return Results.Problem(title: "Ambiente de produção bloqueado.", statusCode: 403);
