@@ -213,7 +213,7 @@ app.MapPost("/api/nfe/distribuir", async (HttpRequest request, IConfiguration co
         return Results.BadRequest(new { erro = "O certificado deve estar no formato .PFX ou .P12." });
     if (string.IsNullOrWhiteSpace(password)) return Results.BadRequest(new { erro = "Informe a senha do certificado." });
 
-    var connectionString = config.GetConnectionString("NsuDatabase");
+    var connectionString = NormalizePostgresConnectionString(config.GetConnectionString("NsuDatabase"));
     if (string.IsNullOrWhiteSpace(connectionString))
         return Results.Problem(title: "Controle centralizado de NSU não configurado.", detail: "A conexão segura com o armazenamento de sincronização não está disponível.", statusCode: 503);
 
