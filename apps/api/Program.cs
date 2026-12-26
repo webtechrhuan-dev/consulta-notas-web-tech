@@ -117,6 +117,57 @@ app.MapPost("/api/nfe/consultar-chave", async (HttpRequest request, IConfigurati
 .WithMetadata(new RequestSizeLimitAttribute(2_100_000), new RequestFormLimitsAttribute { MultipartBodyLengthLimit = 2_100_000 });
 
 
+
+app.MapPost("/api/nfe/consultar-situacao", async (HttpRequest request, IConfiguration config, CancellationToken ct) =>
+{
+    if (!request.HasFormContentType) return Results.BadRequest(new { erro = "Envie os dados como multipart/form-data." });
+    var form = await request.ReadFormAsync(ct);
+    var key = Digits(form["chave"]);
+    if (!IsValidAccessKey(key)) return Results.BadRequest(new { erro = "A chave deve conter 44 dígitos válidos." });
+    var file = form.Files.GetFile("certificado");
+    var password = form["senha"].ToString();
+    if (file is null || file.Length == 0 || file.Length > 2_000_000 || string.IsNullOrWhiteSpace(password))
+        return Results.BadRequest(new { erro = "Informe o certificado A1 e sua senha." });
+    try
+    {
+        await using var stream = new MemoryStream();
+        await file.CopyToAsync(stream, ct);
+        using var certificate = X509CertificateLoader.LoadPkcs12(stream.ToArray(), password, X509KeyStorageFlags.EphemeralKeySet);
+        if (!certificate.HasPrivateKey || certificate.NotAfter.ToUniversalTime() <= DateTime.UtcNow)
+            return Results.BadRequest(new { erro = "Certificado inválido, vencido ou sem chave privada." });
+        var cnpj = ExtractCnpj(certificate);
+        if (cnpj is null) return Results.BadRequest(new { erro = "Não foi possível identificar o CNPJ no certificado." });
+        var uf = key[..2];
+        var production = (config["Sefaz:Environment"] ?? "homologacao").Equals("producao", StringComparison.OrdinalIgnoreCase);
+        if (production && !config.GetValue<bool>("Sefaz:AllowProduction"))
+            return Results.Problem(title: "Ambiente de produção bloqueado.", statusCode: 403);
+        var endpoint = config[$"Sefaz:ProtocolEndpoints:{uf}:{(production ? "Production" : "Homologation")}"];
+        if (!Uri.TryCreate(endpoint, UriKind.Absolute, out var endpointUri) || endpointUri.Scheme != Uri.UriSchemeHttps)
+            return Results.BadRequest(new { erro = $"O endpoint de consulta de protocolo para a UF {uf} ainda não está configurado." });
+        var soap = BuildProtocolSoapRequest(production ? "1" : "2", key);
+        using var handler = new HttpClientHandler { ClientCertificateOptions = ClientCertificateOption.Manual };
+        handler.ClientCertificates.Add(certificate);
+        using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(config.GetValue("Sefaz:TimeoutSeconds", 45)) };
+        using var content = new StringContent(soap, Encoding.UTF8, "application/soap+xml");
+        using var response = await client.PostAsync(endpointUri, content, ct);
+        var responseText = await ReadLimitedAsync(response.Content, 10_000_000, ct);
+        if (!response.IsSuccessStatusCode)
+            return Results.Problem(title: "A SEFAZ recusou a consulta de protocolo.", detail: $"HTTP {(int)response.StatusCode}.", statusCode: 502);
+        var doc = ParseXmlSafely(responseText);
+        var status = doc.Descendants().FirstOrDefault(x => x.Name.LocalName == "cStat")?.Value ?? "000";
+        var reason = doc.Descendants().FirstOrDefault(x => x.Name.LocalName == "xMotivo")?.Value ?? "Retorno sem motivo informado.";
+        var protocol = doc.Descendants().FirstOrDefault(x => x.Name.LocalName == "nProt")?.Value;
+        return Results.Ok(new { ambiente = production ? "producao" : "homologacao", chave = key, cStat = status, xMotivo = reason, protocolo = protocol, cnpjCertificado = cnpj, uf });
+    }
+    catch (CryptographicException) { return Results.BadRequest(new { erro = "Não foi possível abrir o certificado. Confira o arquivo e a senha." }); }
+    catch (TaskCanceledException) when (!ct.IsCancellationRequested) { return Results.Problem(title: "Tempo limite da consulta de protocolo excedido.", statusCode: 504); }
+    catch (HttpRequestException) { return Results.Problem(title: "Não foi possível conectar à SEFAZ autorizadora.", statusCode: 502); }
+    catch (XmlException) { return Results.Problem(title: "A SEFAZ retornou XML inválido.", statusCode: 502); }
+})
+.DisableAntiforgery()
+.RequireRateLimiting("sefaz")
+.WithMetadata(new RequestSizeLimitAttribute(2_100_000), new RequestFormLimitsAttribute { MultipartBodyLengthLimit = 2_100_000 });
+
 app.MapPost("/api/nfe/distribuir", async (HttpRequest request, IConfiguration config, CancellationToken ct) =>
 {
     if (!request.HasFormContentType) return Results.BadRequest(new { erro = "Envie os dados como multipart/form-data." });
