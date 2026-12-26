@@ -313,8 +313,488 @@ app.MapPost("/api/nfe/distribuir", async (HttpRequest request, IConfiguration co
         await using (var save = new NpgsqlCommand("""
             UPDATE public.sefaz_distribution_state
             SET last_nsu = CASE
-                    WHEN @status IN ('137', '138', '656') AND @last_nsu ~ '^[0-9]{15}$' THEN @last_nsu
+                    WHEN @last_nsu ~ '^[0-9]{15}
+                    WHEN @status = '656' OR @status = '137'
+                         OR (@status = '138' AND @last_nsu ~ '^[0-9]{15}$' AND @max_nsu ~ '^[0-9]{15}$' AND @last_nsu >= @max_nsu)
+                    THEN now() + interval '1 hour'
+                    ELSE NULL
+                END,
+                lease_until = NULL,
+                lease_token = NULL,
+                last_status = @status,
+                last_reason = @reason,
+                updated_at = now()
+            WHERE cnpj = @cnpj AND lease_token = @token
+            """, db))
+        {
+            save.Parameters.AddWithValue("status", parsed.Status);
+            save.Parameters.AddWithValue("last_nsu", parsed.UltNSU);
+            save.Parameters.AddWithValue("max_nsu", parsed.MaxNSU);
+            save.Parameters.AddWithValue("reason", parsed.Reason);
+            save.Parameters.AddWithValue("cnpj", cnpj);
+            save.Parameters.AddWithValue("token", leaseToken.Value);
+            await save.ExecuteNonQueryAsync(ct);
+            leaseToken = null;
+        }
+
+        return Results.Ok(new
+        {
+            ambiente = production ? "producao" : "homologacao",
+            cnpj,
+            cStat = parsed.Status,
+            xMotivo = parsed.Reason,
+            ultNSU = parsed.UltNSU,
+            maxNSU = parsed.MaxNSU,
+            documentos = parsed.Documents,
+            proximaConsultaEm = parsed.Status is "137" or "656" || (parsed.Status == "138" && parsed.UltNSU == parsed.MaxNSU)
+                ? DateTimeOffset.UtcNow.AddHours(1)
+                : (DateTimeOffset?)null
+        });
+    }
+    catch (CryptographicException) { return Results.BadRequest(new { erro = "Não foi possível abrir o certificado. Confira o arquivo e a senha." }); }
+    catch (NpgsqlException ex)
+    {
+        app.Logger.LogError("Falha no armazenamento centralizado de NSU: {ErrorType}", ex.GetType().Name);
+        return Results.Problem(title: "Não foi possível acessar o controle centralizado de NSU.", statusCode: 503);
+    }
+    catch (TaskCanceledException) when (!ct.IsCancellationRequested) { return Results.Problem(title: "Tempo limite da comunicação com a SEFAZ excedido.", statusCode: 504); }
+    catch (HttpRequestException) { return Results.Problem(title: "Não foi possível estabelecer conexão com a SEFAZ.", statusCode: 502); }
+    catch (XmlException) { return Results.Problem(title: "A SEFAZ retornou uma resposta XML inválida.", statusCode: 502); }
+    catch (InvalidDataException) { return Results.Problem(title: "A SEFAZ retornou um documento compactado inválido ou acima do limite.", statusCode: 502); }
+    catch (InvalidOperationException) { return Results.Problem(title: "A resposta da SEFAZ excedeu os limites de processamento.", statusCode: 502); }
+    finally
+    {
+        if (leaseToken.HasValue)
+        {
+            try
+            {
+                await using var releaseDb = new NpgsqlConnection(connectionString);
+                await releaseDb.OpenAsync(CancellationToken.None);
+                await using var release = new NpgsqlCommand("""
+                    UPDATE public.sefaz_distribution_state
+                    SET lease_until = NULL, lease_token = NULL, updated_at = now()
+                    WHERE lease_token = @token
+                    """, releaseDb);
+                release.Parameters.AddWithValue("token", leaseToken.Value);
+                await release.ExecuteNonQueryAsync(CancellationToken.None);
+            }
+            catch (Exception ex)
+            {
+                app.Logger.LogWarning("Não foi possível liberar o bloqueio interno de consulta: {ErrorType}", ex.GetType().Name);
+            }
+        }
+    }
+})
+.DisableAntiforgery()
+.RequireRateLimiting("sefaz")
+.WithMetadata(new RequestSizeLimitAttribute(2_100_000), new RequestFormLimitsAttribute { MultipartBodyLengthLimit = 2_100_000 });
+app.Run();
+
+static string? NormalizePostgresConnectionString(string? value)
+{
+    if (string.IsNullOrWhiteSpace(value)) return null;
+
+    if (!Uri.TryCreate(value, UriKind.Absolute, out var uri) ||
+        (uri.Scheme != "postgres" && uri.Scheme != "postgresql"))
+        return value;
+
+    var credentials = uri.UserInfo.Split(':', 2);
+    if (credentials.Length != 2)
+        throw new ArgumentException("A URI do PostgreSQL não contém credenciais válidas.");
+
+    var database = Uri.UnescapeDataString(uri.AbsolutePath.Trim('/'));
+    if (string.IsNullOrWhiteSpace(database))
+        throw new ArgumentException("A URI do PostgreSQL não informa o banco de dados.");
+
+    var builder = new NpgsqlConnectionStringBuilder
+    {
+        Host = uri.Host,
+        Port = uri.IsDefaultPort ? 5432 : uri.Port,
+        Username = Uri.UnescapeDataString(credentials[0]),
+        Password = Uri.UnescapeDataString(credentials[1]),
+        Database = database,
+        SslMode = SslMode.Require
+    };
+
+    return builder.ConnectionString;
+}
+
+static string Digits(string? value) => FiscalRules.Digits(value);
+
+static bool IsValidAccessKey(string key) => FiscalRules.IsValidAccessKey(key);
+
+static string? ExtractCnpj(X509Certificate2 certificate)
+{
+    var subject = certificate.Subject;
+    var candidates = Regex.Matches(subject, @"(?<!\d)(?:\d[./\s-]?){14}(?!\d)");
+    foreach (Match match in candidates)
+    {
+        var digits = Digits(match.Value);
+        if (IsValidCnpj(digits)) return digits;
+    }
+    return null;
+}
+
+static bool IsValidCnpj(string value) => FiscalRules.IsValidCnpj(value);
+
+static string BuildSoapRequest(string tpAmb, string cnpj, string key) => $"""
+<?xml version="1.0" encoding="UTF-8"?>
+<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"
+               xmlns:xsd="http://www.w3.org/2001/XMLSchema"
+               xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <soap:Body>
+    <nfeDistDFeInteresse xmlns="http://www.portalfiscal.inf.br/nfe/wsdl/NFeDistribuicaoDFe">
+      <nfeDadosMsg xmlns="http://www.portalfiscal.inf.br/nfe/wsdl/NFeDistribuicaoDFe">
+        <distDFeInt xmlns="http://www.portalfiscal.inf.br/nfe" versao="1.01">
+          <tpAmb>{tpAmb}</tpAmb>
+          <CNPJ>{cnpj}</CNPJ>
+          <consChNFe>
+            <chNFe>{key}</chNFe>
+          </consChNFe>
+        </distDFeInt>
+      </nfeDadosMsg>
+    </nfeDistDFeInteresse>
+  </soap:Body>
+</soap:Envelope>
+""";
+
+
+static string BuildProtocolSoapRequest(string tpAmb, string key) => $"""
+<?xml version="1.0" encoding="UTF-8"?>
+<soap12:Envelope xmlns:soap12="http://www.w3.org/2003/05/soap-envelope">
+  <soap12:Body>
+    <nfeConsultaNF xmlns="http://www.portalfiscal.inf.br/nfe/wsdl/NFeConsultaProtocolo4">
+      <nfeDadosMsg>
+        <consSitNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00">
+          <tpAmb>{tpAmb}</tpAmb>
+          <xServ>CONSULTAR</xServ>
+          <chNFe>{key}</chNFe>
+        </consSitNFe>
+      </nfeDadosMsg>
+    </nfeConsultaNF>
+  </soap12:Body>
+</soap12:Envelope>
+""";
+
+static string BuildDistributionSoapRequest(string tpAmb, string cnpj, string ultNSU) => $"""
+<?xml version="1.0" encoding="UTF-8"?>
+<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <soap:Body>
+    <nfeDistDFeInteresse xmlns="http://www.portalfiscal.inf.br/nfe/wsdl/NFeDistribuicaoDFe">
+      <nfeDadosMsg xmlns="http://www.portalfiscal.inf.br/nfe/wsdl/NFeDistribuicaoDFe">
+        <distDFeInt xmlns="http://www.portalfiscal.inf.br/nfe" versao="1.01">
+          <tpAmb>{tpAmb}</tpAmb>
+          <CNPJ>{cnpj}</CNPJ>
+          <distNSU><ultNSU>{ultNSU}</ultNSU></distNSU>
+        </distDFeInt>
+      </nfeDadosMsg>
+    </nfeDistDFeInteresse>
+  </soap:Body>
+</soap:Envelope>
+""";
+
+static (string Status, string Reason, string UltNSU, string MaxNSU, List<object> Documents) ParseDistributionResponse(string xml)
+{
+    var document = ParseXmlSafely(xml);
+    var status = document.Descendants().FirstOrDefault(x => x.Name.LocalName == "cStat")?.Value ?? "000";
+    var reason = document.Descendants().FirstOrDefault(x => x.Name.LocalName == "xMotivo")?.Value ?? "Retorno sem motivo informado.";
+    var ultNSU = document.Descendants().FirstOrDefault(x => x.Name.LocalName == "ultNSU")?.Value ?? "000000000000000";
+    var maxNSU = document.Descendants().FirstOrDefault(x => x.Name.LocalName == "maxNSU")?.Value ?? "000000000000000";
+    var parsed = ParseResponse(xml);
+    return (status, reason, ultNSU, maxNSU, parsed.Documents);
+}
+
+static async Task<string> ReadLimitedAsync(HttpContent content, int maxBytes, CancellationToken ct)
+{
+    await using var input = await content.ReadAsStreamAsync(ct);
+    await using var output = new MemoryStream();
+    var buffer = new byte[81920];
+    int read;
+    while ((read = await input.ReadAsync(buffer, ct)) > 0)
+    {
+        if (output.Length + read > maxBytes)
+            throw new InvalidOperationException("Resposta acima do limite.");
+        await output.WriteAsync(buffer.AsMemory(0, read), ct);
+    }
+    return Encoding.UTF8.GetString(output.ToArray());
+}
+
+static XDocument ParseXmlSafely(string xml) => FiscalRules.ParseXmlSafely(xml);
+
+static (string Status, string Reason, List<object> Documents) ParseResponse(string xml)
+{
+    var document = ParseXmlSafely(xml);
+    var status = document.Descendants().FirstOrDefault(x => x.Name.LocalName == "cStat")?.Value ?? "000";
+    var reason = document.Descendants().FirstOrDefault(x => x.Name.LocalName == "xMotivo")?.Value ?? "Retorno sem motivo informado.";
+    var documents = new List<object>();
+    foreach (var item in document.Descendants().Where(x => x.Name.LocalName == "docZip"))
+    {
+        var compressed = Convert.FromBase64String(item.Value.Trim());
+        using var input = new MemoryStream(compressed);
+        using var gzip = new GZipStream(input, CompressionMode.Decompress);
+        using var output = new MemoryStream();
+        var buffer = new byte[81920];
+        int read;
+        while ((read = gzip.Read(buffer, 0, buffer.Length)) > 0)
+        {
+            if (output.Length + read > 10_000_000)
+                throw new InvalidDataException("Documento descompactado acima do limite.");
+            output.Write(buffer, 0, read);
+        }
+        var fiscalXml = Encoding.UTF8.GetString(output.ToArray());
+        _ = ParseXmlSafely(fiscalXml);
+        var nsu = item.Attribute("NSU")?.Value ?? "documento";
+        var schema = item.Attribute("schema")?.Value ?? "documento";
+        documents.Add(new { nsu, schema, xml = fiscalXml, fileName = $"{SafeFilePart(schema)}-{nsu}.xml" });
+    }
+    return (status, reason, documents);
+}
+
+static string SafeFilePart(string value) => Regex.Replace(value, @"[^A-Za-z0-9_-]", "_");
+ THEN @last_nsu
                     ELSE last_nsu
+                END,
+                max_nsu = CASE
+                    WHEN @max_nsu ~ '^[0-9]{15}
+                    WHEN @status = '656' OR @status = '137'
+                         OR (@status = '138' AND @last_nsu ~ '^[0-9]{15}$' AND @max_nsu ~ '^[0-9]{15}$' AND @last_nsu >= @max_nsu)
+                    THEN now() + interval '1 hour'
+                    ELSE NULL
+                END,
+                lease_until = NULL,
+                lease_token = NULL,
+                last_status = @status,
+                last_reason = @reason,
+                updated_at = now()
+            WHERE cnpj = @cnpj AND lease_token = @token
+            """, db))
+        {
+            save.Parameters.AddWithValue("status", parsed.Status);
+            save.Parameters.AddWithValue("last_nsu", parsed.UltNSU);
+            save.Parameters.AddWithValue("max_nsu", parsed.MaxNSU);
+            save.Parameters.AddWithValue("reason", parsed.Reason);
+            save.Parameters.AddWithValue("cnpj", cnpj);
+            save.Parameters.AddWithValue("token", leaseToken.Value);
+            await save.ExecuteNonQueryAsync(ct);
+            leaseToken = null;
+        }
+
+        return Results.Ok(new
+        {
+            ambiente = production ? "producao" : "homologacao",
+            cnpj,
+            cStat = parsed.Status,
+            xMotivo = parsed.Reason,
+            ultNSU = parsed.UltNSU,
+            maxNSU = parsed.MaxNSU,
+            documentos = parsed.Documents,
+            proximaConsultaEm = parsed.Status is "137" or "656" || (parsed.Status == "138" && parsed.UltNSU == parsed.MaxNSU)
+                ? DateTimeOffset.UtcNow.AddHours(1)
+                : (DateTimeOffset?)null
+        });
+    }
+    catch (CryptographicException) { return Results.BadRequest(new { erro = "Não foi possível abrir o certificado. Confira o arquivo e a senha." }); }
+    catch (NpgsqlException ex)
+    {
+        app.Logger.LogError("Falha no armazenamento centralizado de NSU: {ErrorType}", ex.GetType().Name);
+        return Results.Problem(title: "Não foi possível acessar o controle centralizado de NSU.", statusCode: 503);
+    }
+    catch (TaskCanceledException) when (!ct.IsCancellationRequested) { return Results.Problem(title: "Tempo limite da comunicação com a SEFAZ excedido.", statusCode: 504); }
+    catch (HttpRequestException) { return Results.Problem(title: "Não foi possível estabelecer conexão com a SEFAZ.", statusCode: 502); }
+    catch (XmlException) { return Results.Problem(title: "A SEFAZ retornou uma resposta XML inválida.", statusCode: 502); }
+    catch (InvalidDataException) { return Results.Problem(title: "A SEFAZ retornou um documento compactado inválido ou acima do limite.", statusCode: 502); }
+    catch (InvalidOperationException) { return Results.Problem(title: "A resposta da SEFAZ excedeu os limites de processamento.", statusCode: 502); }
+    finally
+    {
+        if (leaseToken.HasValue)
+        {
+            try
+            {
+                await using var releaseDb = new NpgsqlConnection(connectionString);
+                await releaseDb.OpenAsync(CancellationToken.None);
+                await using var release = new NpgsqlCommand("""
+                    UPDATE public.sefaz_distribution_state
+                    SET lease_until = NULL, lease_token = NULL, updated_at = now()
+                    WHERE lease_token = @token
+                    """, releaseDb);
+                release.Parameters.AddWithValue("token", leaseToken.Value);
+                await release.ExecuteNonQueryAsync(CancellationToken.None);
+            }
+            catch (Exception ex)
+            {
+                app.Logger.LogWarning("Não foi possível liberar o bloqueio interno de consulta: {ErrorType}", ex.GetType().Name);
+            }
+        }
+    }
+})
+.DisableAntiforgery()
+.RequireRateLimiting("sefaz")
+.WithMetadata(new RequestSizeLimitAttribute(2_100_000), new RequestFormLimitsAttribute { MultipartBodyLengthLimit = 2_100_000 });
+app.Run();
+
+static string? NormalizePostgresConnectionString(string? value)
+{
+    if (string.IsNullOrWhiteSpace(value)) return null;
+
+    if (!Uri.TryCreate(value, UriKind.Absolute, out var uri) ||
+        (uri.Scheme != "postgres" && uri.Scheme != "postgresql"))
+        return value;
+
+    var credentials = uri.UserInfo.Split(':', 2);
+    if (credentials.Length != 2)
+        throw new ArgumentException("A URI do PostgreSQL não contém credenciais válidas.");
+
+    var database = Uri.UnescapeDataString(uri.AbsolutePath.Trim('/'));
+    if (string.IsNullOrWhiteSpace(database))
+        throw new ArgumentException("A URI do PostgreSQL não informa o banco de dados.");
+
+    var builder = new NpgsqlConnectionStringBuilder
+    {
+        Host = uri.Host,
+        Port = uri.IsDefaultPort ? 5432 : uri.Port,
+        Username = Uri.UnescapeDataString(credentials[0]),
+        Password = Uri.UnescapeDataString(credentials[1]),
+        Database = database,
+        SslMode = SslMode.Require
+    };
+
+    return builder.ConnectionString;
+}
+
+static string Digits(string? value) => FiscalRules.Digits(value);
+
+static bool IsValidAccessKey(string key) => FiscalRules.IsValidAccessKey(key);
+
+static string? ExtractCnpj(X509Certificate2 certificate)
+{
+    var subject = certificate.Subject;
+    var candidates = Regex.Matches(subject, @"(?<!\d)(?:\d[./\s-]?){14}(?!\d)");
+    foreach (Match match in candidates)
+    {
+        var digits = Digits(match.Value);
+        if (IsValidCnpj(digits)) return digits;
+    }
+    return null;
+}
+
+static bool IsValidCnpj(string value) => FiscalRules.IsValidCnpj(value);
+
+static string BuildSoapRequest(string tpAmb, string cnpj, string key) => $"""
+<?xml version="1.0" encoding="UTF-8"?>
+<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"
+               xmlns:xsd="http://www.w3.org/2001/XMLSchema"
+               xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <soap:Body>
+    <nfeDistDFeInteresse xmlns="http://www.portalfiscal.inf.br/nfe/wsdl/NFeDistribuicaoDFe">
+      <nfeDadosMsg xmlns="http://www.portalfiscal.inf.br/nfe/wsdl/NFeDistribuicaoDFe">
+        <distDFeInt xmlns="http://www.portalfiscal.inf.br/nfe" versao="1.01">
+          <tpAmb>{tpAmb}</tpAmb>
+          <CNPJ>{cnpj}</CNPJ>
+          <consChNFe>
+            <chNFe>{key}</chNFe>
+          </consChNFe>
+        </distDFeInt>
+      </nfeDadosMsg>
+    </nfeDistDFeInteresse>
+  </soap:Body>
+</soap:Envelope>
+""";
+
+
+static string BuildProtocolSoapRequest(string tpAmb, string key) => $"""
+<?xml version="1.0" encoding="UTF-8"?>
+<soap12:Envelope xmlns:soap12="http://www.w3.org/2003/05/soap-envelope">
+  <soap12:Body>
+    <nfeConsultaNF xmlns="http://www.portalfiscal.inf.br/nfe/wsdl/NFeConsultaProtocolo4">
+      <nfeDadosMsg>
+        <consSitNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00">
+          <tpAmb>{tpAmb}</tpAmb>
+          <xServ>CONSULTAR</xServ>
+          <chNFe>{key}</chNFe>
+        </consSitNFe>
+      </nfeDadosMsg>
+    </nfeConsultaNF>
+  </soap12:Body>
+</soap12:Envelope>
+""";
+
+static string BuildDistributionSoapRequest(string tpAmb, string cnpj, string ultNSU) => $"""
+<?xml version="1.0" encoding="UTF-8"?>
+<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <soap:Body>
+    <nfeDistDFeInteresse xmlns="http://www.portalfiscal.inf.br/nfe/wsdl/NFeDistribuicaoDFe">
+      <nfeDadosMsg xmlns="http://www.portalfiscal.inf.br/nfe/wsdl/NFeDistribuicaoDFe">
+        <distDFeInt xmlns="http://www.portalfiscal.inf.br/nfe" versao="1.01">
+          <tpAmb>{tpAmb}</tpAmb>
+          <CNPJ>{cnpj}</CNPJ>
+          <distNSU><ultNSU>{ultNSU}</ultNSU></distNSU>
+        </distDFeInt>
+      </nfeDadosMsg>
+    </nfeDistDFeInteresse>
+  </soap:Body>
+</soap:Envelope>
+""";
+
+static (string Status, string Reason, string UltNSU, string MaxNSU, List<object> Documents) ParseDistributionResponse(string xml)
+{
+    var document = ParseXmlSafely(xml);
+    var status = document.Descendants().FirstOrDefault(x => x.Name.LocalName == "cStat")?.Value ?? "000";
+    var reason = document.Descendants().FirstOrDefault(x => x.Name.LocalName == "xMotivo")?.Value ?? "Retorno sem motivo informado.";
+    var ultNSU = document.Descendants().FirstOrDefault(x => x.Name.LocalName == "ultNSU")?.Value ?? "000000000000000";
+    var maxNSU = document.Descendants().FirstOrDefault(x => x.Name.LocalName == "maxNSU")?.Value ?? "000000000000000";
+    var parsed = ParseResponse(xml);
+    return (status, reason, ultNSU, maxNSU, parsed.Documents);
+}
+
+static async Task<string> ReadLimitedAsync(HttpContent content, int maxBytes, CancellationToken ct)
+{
+    await using var input = await content.ReadAsStreamAsync(ct);
+    await using var output = new MemoryStream();
+    var buffer = new byte[81920];
+    int read;
+    while ((read = await input.ReadAsync(buffer, ct)) > 0)
+    {
+        if (output.Length + read > maxBytes)
+            throw new InvalidOperationException("Resposta acima do limite.");
+        await output.WriteAsync(buffer.AsMemory(0, read), ct);
+    }
+    return Encoding.UTF8.GetString(output.ToArray());
+}
+
+static XDocument ParseXmlSafely(string xml) => FiscalRules.ParseXmlSafely(xml);
+
+static (string Status, string Reason, List<object> Documents) ParseResponse(string xml)
+{
+    var document = ParseXmlSafely(xml);
+    var status = document.Descendants().FirstOrDefault(x => x.Name.LocalName == "cStat")?.Value ?? "000";
+    var reason = document.Descendants().FirstOrDefault(x => x.Name.LocalName == "xMotivo")?.Value ?? "Retorno sem motivo informado.";
+    var documents = new List<object>();
+    foreach (var item in document.Descendants().Where(x => x.Name.LocalName == "docZip"))
+    {
+        var compressed = Convert.FromBase64String(item.Value.Trim());
+        using var input = new MemoryStream(compressed);
+        using var gzip = new GZipStream(input, CompressionMode.Decompress);
+        using var output = new MemoryStream();
+        var buffer = new byte[81920];
+        int read;
+        while ((read = gzip.Read(buffer, 0, buffer.Length)) > 0)
+        {
+            if (output.Length + read > 10_000_000)
+                throw new InvalidDataException("Documento descompactado acima do limite.");
+            output.Write(buffer, 0, read);
+        }
+        var fiscalXml = Encoding.UTF8.GetString(output.ToArray());
+        _ = ParseXmlSafely(fiscalXml);
+        var nsu = item.Attribute("NSU")?.Value ?? "documento";
+        var schema = item.Attribute("schema")?.Value ?? "documento";
+        documents.Add(new { nsu, schema, xml = fiscalXml, fileName = $"{SafeFilePart(schema)}-{nsu}.xml" });
+    }
+    return (status, reason, documents);
+}
+
+static string SafeFilePart(string value) => Regex.Replace(value, @"[^A-Za-z0-9_-]", "_");
+ THEN @max_nsu
+                    ELSE max_nsu
                 END,
                 next_allowed_at = CASE
                     WHEN @status = '656' OR @status = '137'
