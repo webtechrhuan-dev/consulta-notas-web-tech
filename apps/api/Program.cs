@@ -141,7 +141,9 @@ app.MapPost("/api/nfe/danfe", async (HttpRequest request, CancellationToken ct) 
     }
 })
 .Accepts<string>("application/xml")
-.Produces(StatusCodes.Status200OK, contentType: "application/pdf");
+.Produces(StatusCodes.Status200OK, contentType: "application/pdf")
+.RequireRateLimiting("sefaz")
+.WithMetadata(new RequestSizeLimitAttribute(10_500_000));
 
 app.MapPost("/api/nfe/consultar-situacao", async (HttpRequest request, IConfiguration config, CancellationToken ct) =>
 {
@@ -158,7 +160,7 @@ app.MapPost("/api/nfe/consultar-situacao", async (HttpRequest request, IConfigur
         await using var stream = new MemoryStream();
         await file.CopyToAsync(stream, ct);
         using var certificate = X509CertificateLoader.LoadPkcs12(stream.ToArray(), password, X509KeyStorageFlags.EphemeralKeySet);
-        if (!certificate.HasPrivateKey || certificate.NotAfter.ToUniversalTime() <= DateTime.UtcNow)
+        if (!certificate.HasPrivateKey || certificate.NotBefore.ToUniversalTime() > DateTime.UtcNow || certificate.NotAfter.ToUniversalTime() <= DateTime.UtcNow)
             return Results.BadRequest(new { erro = "Certificado inválido, vencido ou sem chave privada." });
         var cnpj = ExtractCnpj(certificate);
         if (cnpj is null) return Results.BadRequest(new { erro = "Não foi possível identificar o CNPJ no certificado." });
@@ -174,6 +176,7 @@ app.MapPost("/api/nfe/consultar-situacao", async (HttpRequest request, IConfigur
         handler.ClientCertificates.Add(certificate);
         using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(config.GetValue("Sefaz:TimeoutSeconds", 45)) };
         using var content = new StringContent(soap, Encoding.UTF8, "application/soap+xml");
+        content.Headers.ContentType!.Parameters.Add(new System.Net.Http.Headers.NameValueHeaderValue("action", "\"http://www.portalfiscal.inf.br/nfe/wsdl/NFeConsultaProtocolo4/nfeConsultaNF\""));
         using var response = await client.PostAsync(endpointUri, content, ct);
         var responseText = await ReadLimitedAsync(response.Content, 10_000_000, ct);
         if (!response.IsSuccessStatusCode)
