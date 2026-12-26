@@ -310,16 +310,23 @@ app.MapPost("/api/nfe/distribuir", async (HttpRequest request, IConfiguration co
             return Results.Problem(title: "A SEFAZ recusou a comunicação de distribuição.", detail: $"HTTP {(int)response.StatusCode}.", statusCode: 502);
 
         var parsed = ParseDistributionResponse(responseText);
+        var persistNsu = DistributionNsuPolicy.ShouldPersistNsu(parsed.Status, parsed.UltNSU, parsed.MaxNSU);
+        if (parsed.Status is "137" or "138" && !persistNsu)
+            return Results.Problem(title: "A SEFAZ retornou NSU inválido.", detail: "Os campos ultNSU/maxNSU não estão no formato esperado ou apresentam uma sequência inconsistente. O estado anterior foi preservado.", statusCode: 502);
+
+        var cooldown = DistributionNsuPolicy.RequiresOneHourCooldown(parsed.Status, parsed.UltNSU, parsed.MaxNSU);
         await using (var save = new NpgsqlCommand("""
             UPDATE public.sefaz_distribution_state
             SET last_nsu = CASE
-                    WHEN @status IN ('137', '138', '656') AND @last_nsu ~ '^[0-9]{15}$' THEN @last_nsu
+                    WHEN @persist_nsu THEN GREATEST(last_nsu, @last_nsu)
                     ELSE last_nsu
                 END,
+                max_nsu = CASE
+                    WHEN @persist_nsu THEN GREATEST(max_nsu, @max_nsu)
+                    ELSE max_nsu
+                END,
                 next_allowed_at = CASE
-                    WHEN @status = '656' OR @status = '137'
-                         OR (@status = '138' AND @last_nsu ~ '^[0-9]{15}$' AND @max_nsu ~ '^[0-9]{15}$' AND @last_nsu >= @max_nsu)
-                    THEN now() + interval '1 hour'
+                    WHEN @cooldown THEN now() + interval '1 hour'
                     ELSE NULL
                 END,
                 lease_until = NULL,
@@ -330,13 +337,17 @@ app.MapPost("/api/nfe/distribuir", async (HttpRequest request, IConfiguration co
             WHERE cnpj = @cnpj AND lease_token = @token
             """, db))
         {
-            save.Parameters.AddWithValue("status", parsed.Status);
+            save.Parameters.AddWithValue("persist_nsu", persistNsu);
+            save.Parameters.AddWithValue("cooldown", cooldown);
             save.Parameters.AddWithValue("last_nsu", parsed.UltNSU);
             save.Parameters.AddWithValue("max_nsu", parsed.MaxNSU);
+            save.Parameters.AddWithValue("status", parsed.Status);
             save.Parameters.AddWithValue("reason", parsed.Reason);
             save.Parameters.AddWithValue("cnpj", cnpj);
             save.Parameters.AddWithValue("token", leaseToken.Value);
-            await save.ExecuteNonQueryAsync(ct);
+            var updated = await save.ExecuteNonQueryAsync(ct);
+            if (updated != 1)
+                throw new InvalidOperationException("O estado de NSU perdeu a posse da reserva de consulta antes de salvar o retorno.");
             leaseToken = null;
         }
 
@@ -349,9 +360,7 @@ app.MapPost("/api/nfe/distribuir", async (HttpRequest request, IConfiguration co
             ultNSU = parsed.UltNSU,
             maxNSU = parsed.MaxNSU,
             documentos = parsed.Documents,
-            proximaConsultaEm = parsed.Status is "137" or "656" || (parsed.Status == "138" && parsed.UltNSU == parsed.MaxNSU)
-                ? DateTimeOffset.UtcNow.AddHours(1)
-                : (DateTimeOffset?)null
+            proximaConsultaEm = cooldown ? DateTimeOffset.UtcNow.AddHours(1) : (DateTimeOffset?)null
         });
     }
     catch (CryptographicException) { return Results.BadRequest(new { erro = "Não foi possível abrir o certificado. Confira o arquivo e a senha." }); }
