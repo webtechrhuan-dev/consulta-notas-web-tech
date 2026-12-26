@@ -1,6 +1,6 @@
 "use client";
 
-import { FormEvent, useRef, useState } from "react";
+import { FormEvent, useEffect, useRef, useState } from "react";
 
 type FiscalDocument = { nsu: string; schema: string; xml: string; fileName: string };
 type DistributionResult = { ambiente: string; cnpj: string; cStat: string; xMotivo: string; ultNSU: string; maxNSU: string; documentos: FiscalDocument[]; proximaConsultaEm?: string | null };
@@ -22,6 +22,7 @@ export default function Home() {
   const [certificate, setCertificate] = useState<File | null>(null);
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
+  const [cooldownSeconds, setCooldownSeconds] = useState(0);
   const [error, setError] = useState("");
   const [distribution, setDistribution] = useState<DistributionResult | null>(null);
   const [protocol, setProtocol] = useState<ProtocolResult | null>(null);
@@ -29,6 +30,14 @@ export default function Home() {
   const [issuedXmlText, setIssuedXmlText] = useState("");
   const [pdfBusy, setPdfBusy] = useState<string | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (cooldownSeconds <= 0) return;
+    const timer = window.setInterval(() => setCooldownSeconds(value => Math.max(0, value - 1)), 1000);
+    return () => window.clearInterval(timer);
+  }, [cooldownSeconds > 0]);
+
+  const cooldownLabel = `${String(Math.floor(cooldownSeconds / 60)).padStart(2, "0")}:${String(cooldownSeconds % 60).padStart(2, "0")}`;
 
   function resetResults() { setError(""); setDistribution(null); setProtocol(null); setIssuedXmlText(""); }
 
@@ -51,8 +60,16 @@ export default function Home() {
       data.append("senha", password);
       const response = await fetch(API + "/api/nfe/distribuir", { method: "POST", body: data });
       const body = await response.json().catch(() => null);
-      if (!response.ok) throw new Error(body?.erro || body?.detail || body?.title || "Falha ao consultar distribuição.");
+      if (!response.ok) {
+        if (response.status === 429 && Number.isFinite(Number(body?.segundosRestantes)))
+          setCooldownSeconds(Math.max(0, Number(body.segundosRestantes)));
+        throw new Error(body?.erro || body?.detail || body?.title || "Falha ao consultar distribuição.");
+      }
       const result = body as DistributionResult;
+      if (result.proximaConsultaEm) {
+        const remaining = Math.ceil((new Date(result.proximaConsultaEm).getTime() - Date.now()) / 1000);
+        if (remaining > 0) setCooldownSeconds(remaining);
+      }
       if (digits(result.cnpj) !== cnpj) throw new Error("O CNPJ informado não corresponde ao certificado selecionado.");
       setDistribution(result);
       setPassword("");
@@ -148,7 +165,7 @@ export default function Home() {
         <input id="cnpj" className="text-input" inputMode="numeric" autoComplete="off" placeholder="00.000.000/0000-00" value={cnpj} maxLength={14} onChange={e => setCnpj(digits(e.target.value).slice(0,14))} required />
         <div className="key-meta"><span>O NSU e os intervalos de consulta são controlados centralmente para toda a equipe.</span><span>{cnpj.length}/14</span></div>
         {certificateFields()}
-        <button className="button" type="submit" disabled={busy || cnpj.length !== 14 || !certificate || !password}>{busy ? <><span className="spinner"/> Consultando SEFAZ...</> : <>Buscar notas recebidas <span>→</span></>}</button>
+        <button className="button" type="submit" disabled={busy || cooldownSeconds > 0 || cnpj.length !== 14 || !certificate || !password}>{busy ? <><span className="spinner"/> Consultando SEFAZ...</> : cooldownSeconds > 0 ? <>Aguarde {cooldownLabel} <span>◷</span></> : <>Buscar notas recebidas <span>→</span></>}</button>
       </form> : <div className="card">
         <div className="card-title"><div><h2>Consultar situação da nota emitida</h2><p>Consulta protocolo na SEFAZ autorizadora pela chave.</p></div><span className="number">01</span></div>
         <form onSubmit={queryProtocol}>
