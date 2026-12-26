@@ -38,6 +38,13 @@ export default function Home() {
       if (!API) throw new Error("API não configurada. Defina NEXT_PUBLIC_API_URL.");
       if (cnpj.length !== 14) throw new Error("Informe o CNPJ do certificado com 14 dígitos.");
       if (!certificate || !password) throw new Error("Selecione o certificado A1 e informe a senha.");
+      const cooldownKey = "consultaNotas:cooldown:" + cnpj;
+      const blockedUntil = Number(localStorage.getItem(cooldownKey) ?? "0");
+      if (blockedUntil > Date.now()) {
+        const minutes = Math.ceil((blockedUntil - Date.now()) / 60000);
+        throw new Error(`A SEFAZ bloqueou temporariamente as consultas deste CNPJ. Aguarde mais ${minutes} minuto(s) antes de tentar novamente.`);
+      }
+      localStorage.removeItem(cooldownKey);
       const saved = localStorage.getItem("consultaNotas:ultNSU:" + cnpj) ?? "000000000000000";
       const data = new FormData();
       data.append("ultNSU", saved);
@@ -51,9 +58,12 @@ export default function Home() {
       if (digits(result.cnpj) !== cnpj) throw new Error("O CNPJ informado não corresponde ao certificado selecionado.");
       setDistribution(result);
       setPassword("");
-      if (result.cStat === "656") throw new Error("A SEFAZ aplicou bloqueio por consumo indevido. Aguarde o prazo informado pela SEFAZ antes de consultar novamente.");
-      if ((result.cStat === "137" || result.cStat === "138") && /^\d{15}$/.test(result.ultNSU))
+      if (/^\d{15}$/.test(result.ultNSU) && ["137", "138", "656"].includes(result.cStat))
         localStorage.setItem("consultaNotas:ultNSU:" + cnpj, result.ultNSU);
+      if (result.cStat === "656") {
+        localStorage.setItem("consultaNotas:cooldown:" + cnpj, String(Date.now() + 60 * 60 * 1000));
+        throw new Error("A SEFAZ aplicou bloqueio por consumo indevido. O NSU retornado foi preservado. Aguarde 1 hora antes de consultar novamente.");
+      }
     } catch (e) { setError(e instanceof Error ? e.message : "Erro inesperado na consulta."); }
     finally { setPassword(""); setCertificate(null); if (fileRef.current) fileRef.current.value = ""; setBusy(false); }
   }
