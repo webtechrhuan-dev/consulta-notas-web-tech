@@ -3,7 +3,7 @@
 import { FormEvent, useRef, useState } from "react";
 
 type FiscalDocument = { nsu: string; schema: string; xml: string; fileName: string };
-type DistributionResult = { ambiente: string; cnpj: string; cStat: string; xMotivo: string; ultNSU: string; maxNSU: string; documentos: FiscalDocument[] };
+type DistributionResult = { ambiente: string; cnpj: string; cStat: string; xMotivo: string; ultNSU: string; maxNSU: string; documentos: FiscalDocument[]; proximaConsultaEm?: string | null };
 type ProtocolResult = { ambiente: string; chave: string; cStat: string; xMotivo: string; protocolo?: string; uf: string };
 
 const API = (process.env.NEXT_PUBLIC_API_URL ?? "").replace(/\/$/, "");
@@ -45,9 +45,7 @@ export default function Home() {
         throw new Error(`A SEFAZ bloqueou temporariamente as consultas deste CNPJ. Aguarde mais ${minutes} minuto(s) antes de tentar novamente.`);
       }
       localStorage.removeItem(cooldownKey);
-      const saved = localStorage.getItem("consultaNotas:ultNSU:" + cnpj) ?? "000000000000000";
       const data = new FormData();
-      data.append("ultNSU", saved);
       data.append("cnpj", cnpj);
       data.append("certificado", certificate);
       data.append("senha", password);
@@ -58,12 +56,8 @@ export default function Home() {
       if (digits(result.cnpj) !== cnpj) throw new Error("O CNPJ informado não corresponde ao certificado selecionado.");
       setDistribution(result);
       setPassword("");
-      if (/^\d{15}$/.test(result.ultNSU) && ["137", "138", "656"].includes(result.cStat))
-        localStorage.setItem("consultaNotas:ultNSU:" + cnpj, result.ultNSU);
-      if (result.cStat === "656") {
-        localStorage.setItem("consultaNotas:cooldown:" + cnpj, String(Date.now() + 60 * 60 * 1000));
-        throw new Error("A SEFAZ aplicou bloqueio por consumo indevido. O NSU retornado foi preservado. Aguarde 1 hora antes de consultar novamente.");
-      }
+      if (result.cStat === "656")
+        throw new Error("A SEFAZ aplicou bloqueio por consumo indevido. O NSU retornado foi preservado no controle central. Aguarde o prazo informado antes de consultar novamente.");
     } catch (e) { setError(e instanceof Error ? e.message : "Erro inesperado na consulta."); }
     finally { setPassword(""); setCertificate(null); if (fileRef.current) fileRef.current.value = ""; setBusy(false); }
   }
@@ -152,7 +146,7 @@ export default function Home() {
         <div className="card-title"><div><h2>Distribuição de notas recebidas</h2><p>Busca documentos destinados ao CNPJ do certificado.</p></div><span className="number">01</span></div>
         <label htmlFor="cnpj">CNPJ do certificado</label>
         <input id="cnpj" className="text-input" inputMode="numeric" autoComplete="off" placeholder="00.000.000/0000-00" value={cnpj} maxLength={14} onChange={e => setCnpj(digits(e.target.value).slice(0,14))} required />
-        <div className="key-meta"><span>O NSU de cada CNPJ fica salvo somente neste navegador.</span><span>{cnpj.length}/14</span></div>
+        <div className="key-meta"><span>O NSU e os intervalos de consulta são controlados centralmente para toda a equipe.</span><span>{cnpj.length}/14</span></div>
         {certificateFields()}
         <button className="button" type="submit" disabled={busy || cnpj.length !== 14 || !certificate || !password}>{busy ? <><span className="spinner"/> Consultando SEFAZ...</> : <>Buscar notas recebidas <span>→</span></>}</button>
       </form> : <div className="card">
