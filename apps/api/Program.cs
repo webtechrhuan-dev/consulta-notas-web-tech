@@ -117,17 +117,9 @@ app.MapPost("/api/nfe/consultar-chave", async (HttpRequest request, IConfigurati
 
 app.Run();
 
-static string Digits(string? value) => new((value ?? "").Where(char.IsDigit).ToArray());
+static string Digits(string? value) => FiscalRules.Digits(value);
 
-static bool IsValidAccessKey(string key)
-{
-    if (!Regex.IsMatch(key, @"^\d{44}$")) return false;
-    var sum = 0; var weight = 2;
-    for (var i = 42; i >= 0; i--) { sum += (key[i] - '0') * weight; weight = weight == 9 ? 2 : weight + 1; }
-    var remainder = sum % 11;
-    var check = remainder is 0 or 1 ? 0 : 11 - remainder;
-    return key[43] - '0' == check;
-}
+static bool IsValidAccessKey(string key) => FiscalRules.IsValidAccessKey(key);
 
 static string? ExtractCnpj(X509Certificate2 certificate)
 {
@@ -141,18 +133,7 @@ static string? ExtractCnpj(X509Certificate2 certificate)
     return null;
 }
 
-static bool IsValidCnpj(string value)
-{
-    if (value.Length != 14 || value.Distinct().Count() == 1) return false;
-    static int Digit(string text, int[] weights)
-    {
-        var sum = text.Select((c, i) => (c - '0') * weights[i]).Sum();
-        var r = sum % 11; return r < 2 ? 0 : 11 - r;
-    }
-    int[] first = [5,4,3,2,9,8,7,6,5,4,3,2];
-    int[] second = [6,5,4,3,2,9,8,7,6,5,4,3,2];
-    return value[12] - '0' == Digit(value[..12], first) && value[13] - '0' == Digit(value[..13], second);
-}
+static bool IsValidCnpj(string value) => FiscalRules.IsValidCnpj(value);
 
 static string BuildSoapRequest(string tpAmb, string cnpj, string key) => $"""
 <?xml version="1.0" encoding="utf-8"?>
@@ -187,19 +168,7 @@ static async Task<string> ReadLimitedAsync(HttpContent content, int maxBytes, Ca
     return Encoding.UTF8.GetString(output.ToArray());
 }
 
-static XDocument ParseXmlSafely(string xml)
-{
-    var settings = new XmlReaderSettings
-    {
-        DtdProcessing = DtdProcessing.Prohibit,
-        XmlResolver = null,
-        MaxCharactersInDocument = 20_000_000,
-        MaxCharactersFromEntities = 0
-    };
-    using var textReader = new StringReader(xml);
-    using var reader = XmlReader.Create(textReader, settings);
-    return XDocument.Load(reader);
-}
+static XDocument ParseXmlSafely(string xml) => FiscalRules.ParseXmlSafely(xml);
 
 static (string Status, string Reason, List<object> Documents) ParseResponse(string xml)
 {
