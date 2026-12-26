@@ -11,4 +11,7 @@
   <ItemGroup>
     <PackageReference Include="NFEDanfe" Version="2.3.6" />
   </ItemGroup>
+  <ItemGroup>
+    <Compile Remove="$(NuGetPackageRoot)nfedanfe/2.3.6/contentFiles/any/any/fonts/**/*.ttf" />
+  </ItemGroup>
 </Project>
