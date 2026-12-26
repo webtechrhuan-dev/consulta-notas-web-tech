@@ -10,6 +10,7 @@ using System.Xml.Linq;
 using System.Threading.RateLimiting;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.AspNetCore.Mvc;
+using Npgsql;
 
 var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddCors(options => options.AddDefaultPolicy(policy =>
@@ -201,10 +202,8 @@ app.MapPost("/api/nfe/distribuir", async (HttpRequest request, IConfiguration co
 {
     if (!request.HasFormContentType) return Results.BadRequest(new { erro = "Envie os dados como multipart/form-data." });
     var form = await request.ReadFormAsync(ct);
-    var ultNSO = Digits(form["ultNSU"].ToString());
     var expectedCnpj = Digits(form["cnpj"].ToString());
-    if (ultNSO.Length != 15) return Results.BadRequest(new { erro = "O NSU deve conter 15 dígitos." });
-    if (!IsValidCnpj(expectedCnpj)) return Results.BadRequest(new { erro = "Informe um CNPJ válido para recuperar o NSU correspondente." });
+    if (!IsValidCnpj(expectedCnpj)) return Results.BadRequest(new { erro = "Informe um CNPJ válido para recuperar a sequência centralizada de NSU." });
     var file = form.Files.GetFile("certificado");
     var password = form["senha"].ToString();
     if (file is null || file.Length == 0 || file.Length > 2_000_000)
@@ -214,6 +213,11 @@ app.MapPost("/api/nfe/distribuir", async (HttpRequest request, IConfiguration co
         return Results.BadRequest(new { erro = "O certificado deve estar no formato .PFX ou .P12." });
     if (string.IsNullOrWhiteSpace(password)) return Results.BadRequest(new { erro = "Informe a senha do certificado." });
 
+    var connectionString = config.GetConnectionString("NsuDatabase");
+    if (string.IsNullOrWhiteSpace(connectionString))
+        return Results.Problem(title: "Controle centralizado de NSU não configurado.", detail: "A conexão segura com o armazenamento de sincronização não está disponível.", statusCode: 503);
+
+    Guid? leaseToken = null;
     try
     {
         await using var stream = new MemoryStream();
@@ -226,13 +230,74 @@ app.MapPost("/api/nfe/distribuir", async (HttpRequest request, IConfiguration co
         if (cnpj is null) return Results.BadRequest(new { erro = "Não foi possível identificar o CNPJ no certificado e-CNPJ." });
         if (!string.Equals(cnpj, expectedCnpj, StringComparison.Ordinal))
             return Results.BadRequest(new { erro = "O CNPJ informado não corresponde ao certificado selecionado. O NSU não foi consultado." });
+
         var production = (config["Sefaz:Environment"] ?? "homologacao").Equals("producao", StringComparison.OrdinalIgnoreCase);
         if (production && !config.GetValue<bool>("Sefaz:AllowProduction"))
             return Results.Problem(title: "Ambiente de produção bloqueado.", statusCode: 403);
         var endpoint = config[$"Sefaz:Endpoints:{(production ? "Production" : "Homologation")}"];
         if (!Uri.TryCreate(endpoint, UriKind.Absolute, out var endpointUri) || endpointUri.Scheme != Uri.UriSchemeHttps)
             return Results.Problem(title: "Endpoint da distribuição DF-e não configurado.", statusCode: 503);
-        var soap = BuildDistributionSoapRequest(production ? "1" : "2", cnpj, ultNSO);
+
+        await using var db = new NpgsqlConnection(connectionString);
+        await db.OpenAsync(ct);
+        string lastNsu;
+        await using (var tx = await db.BeginTransactionAsync(ct))
+        {
+            await using (var insert = new NpgsqlCommand("""
+                INSERT INTO public.sefaz_distribution_state (cnpj)
+                VALUES (@cnpj)
+                ON CONFLICT (cnpj) DO NOTHING
+                """, db, tx))
+            {
+                insert.Parameters.AddWithValue("cnpj", cnpj);
+                await insert.ExecuteNonQueryAsync(ct);
+            }
+
+            DateTimeOffset? nextAllowed;
+            DateTimeOffset? leaseUntil;
+            await using (var read = new NpgsqlCommand("""
+                SELECT last_nsu, next_allowed_at, lease_until
+                FROM public.sefaz_distribution_state
+                WHERE cnpj = @cnpj
+                FOR UPDATE
+                """, db, tx))
+            {
+                read.Parameters.AddWithValue("cnpj", cnpj);
+                await using var reader = await read.ExecuteReaderAsync(ct);
+                if (!await reader.ReadAsync(ct)) throw new InvalidOperationException("Não foi possível carregar o estado de NSU.");
+                lastNsu = reader.GetString(0).Trim();
+                nextAllowed = reader.IsDBNull(1) ? null : reader.GetFieldValue<DateTimeOffset>(1);
+                leaseUntil = reader.IsDBNull(2) ? null : reader.GetFieldValue<DateTimeOffset>(2);
+            }
+
+            var now = DateTimeOffset.UtcNow;
+            if (nextAllowed.HasValue && nextAllowed.Value > now)
+                return Results.Json(new
+                {
+                    erro = "A consulta está em intervalo de segurança. A SEFAZ exige aguardar antes de buscar novamente.",
+                    bloqueadoAte = nextAllowed.Value,
+                    segundosRestantes = (int)Math.Ceiling((nextAllowed.Value - now).TotalSeconds),
+                    ultNSU = lastNsu
+                }, statusCode: StatusCodes.Status429TooManyRequests);
+
+            if (leaseUntil.HasValue && leaseUntil.Value > now)
+                return Results.Json(new { erro = "Já existe uma consulta em andamento para este CNPJ. Aguarde a conclusão antes de tentar novamente." }, statusCode: StatusCodes.Status409Conflict);
+
+            leaseToken = Guid.NewGuid();
+            await using var claim = new NpgsqlCommand("""
+                UPDATE public.sefaz_distribution_state
+                SET lease_until = now() + interval '3 minutes',
+                    lease_token = @token,
+                    updated_at = now()
+                WHERE cnpj = @cnpj
+                """, db, tx);
+            claim.Parameters.AddWithValue("token", leaseToken.Value);
+            claim.Parameters.AddWithValue("cnpj", cnpj);
+            await claim.ExecuteNonQueryAsync(ct);
+            await tx.CommitAsync(ct);
+        }
+
+        var soap = BuildDistributionSoapRequest(production ? "1" : "2", cnpj, lastNsu);
         using var handler = new HttpClientHandler { ClientCertificateOptions = ClientCertificateOption.Manual };
         handler.ClientCertificates.Add(certificate);
         using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(config.GetValue("Sefaz:TimeoutSeconds", 45)) };
@@ -243,20 +308,89 @@ app.MapPost("/api/nfe/distribuir", async (HttpRequest request, IConfiguration co
         var responseText = await ReadLimitedAsync(response.Content, 20_000_000, ct);
         if (!response.IsSuccessStatusCode)
             return Results.Problem(title: "A SEFAZ recusou a comunicação de distribuição.", detail: $"HTTP {(int)response.StatusCode}.", statusCode: 502);
+
         var parsed = ParseDistributionResponse(responseText);
-        return Results.Ok(new { ambiente = production ? "producao" : "homologacao", cnpj, cStat = parsed.Status, xMotivo = parsed.Reason, ultNSU = parsed.UltNSU, maxNSU = parsed.MaxNSU, documentos = parsed.Documents });
+        await using (var save = new NpgsqlCommand("""
+            UPDATE public.sefaz_distribution_state
+            SET last_nsu = CASE
+                    WHEN @status IN ('137', '138', '656') AND @last_nsu ~ '^[0-9]{15}$' THEN @last_nsu
+                    ELSE last_nsu
+                END,
+                next_allowed_at = CASE
+                    WHEN @status = '656' OR @status = '137'
+                         OR (@status = '138' AND @last_nsu ~ '^[0-9]{15}$' AND @max_nsu ~ '^[0-9]{15}$' AND @last_nsu >= @max_nsu)
+                    THEN now() + interval '1 hour'
+                    ELSE NULL
+                END,
+                lease_until = NULL,
+                lease_token = NULL,
+                last_status = @status,
+                last_reason = @reason,
+                updated_at = now()
+            WHERE cnpj = @cnpj AND lease_token = @token
+            """, db))
+        {
+            save.Parameters.AddWithValue("status", parsed.Status);
+            save.Parameters.AddWithValue("last_nsu", parsed.UltNSU);
+            save.Parameters.AddWithValue("max_nsu", parsed.MaxNSU);
+            save.Parameters.AddWithValue("reason", parsed.Reason);
+            save.Parameters.AddWithValue("cnpj", cnpj);
+            save.Parameters.AddWithValue("token", leaseToken.Value);
+            await save.ExecuteNonQueryAsync(ct);
+            leaseToken = null;
+        }
+
+        return Results.Ok(new
+        {
+            ambiente = production ? "producao" : "homologacao",
+            cnpj,
+            cStat = parsed.Status,
+            xMotivo = parsed.Reason,
+            ultNSU = parsed.UltNSU,
+            maxNSU = parsed.MaxNSU,
+            documentos = parsed.Documents,
+            proximaConsultaEm = parsed.Status is "137" or "656" || (parsed.Status == "138" && parsed.UltNSU == parsed.MaxNSU)
+                ? DateTimeOffset.UtcNow.AddHours(1)
+                : (DateTimeOffset?)null
+        });
     }
     catch (CryptographicException) { return Results.BadRequest(new { erro = "Não foi possível abrir o certificado. Confira o arquivo e a senha." }); }
+    catch (NpgsqlException ex)
+    {
+        app.Logger.LogError("Falha no armazenamento centralizado de NSU: {ErrorType}", ex.GetType().Name);
+        return Results.Problem(title: "Não foi possível acessar o controle centralizado de NSU.", statusCode: 503);
+    }
     catch (TaskCanceledException) when (!ct.IsCancellationRequested) { return Results.Problem(title: "Tempo limite da comunicação com a SEFAZ excedido.", statusCode: 504); }
     catch (HttpRequestException) { return Results.Problem(title: "Não foi possível estabelecer conexão com a SEFAZ.", statusCode: 502); }
     catch (XmlException) { return Results.Problem(title: "A SEFAZ retornou uma resposta XML inválida.", statusCode: 502); }
     catch (InvalidDataException) { return Results.Problem(title: "A SEFAZ retornou um documento compactado inválido ou acima do limite.", statusCode: 502); }
     catch (InvalidOperationException) { return Results.Problem(title: "A resposta da SEFAZ excedeu os limites de processamento.", statusCode: 502); }
+    finally
+    {
+        if (leaseToken.HasValue)
+        {
+            try
+            {
+                await using var releaseDb = new NpgsqlConnection(connectionString);
+                await releaseDb.OpenAsync(CancellationToken.None);
+                await using var release = new NpgsqlCommand("""
+                    UPDATE public.sefaz_distribution_state
+                    SET lease_until = NULL, lease_token = NULL, updated_at = now()
+                    WHERE lease_token = @token
+                    """, releaseDb);
+                release.Parameters.AddWithValue("token", leaseToken.Value);
+                await release.ExecuteNonQueryAsync(CancellationToken.None);
+            }
+            catch (Exception ex)
+            {
+                app.Logger.LogWarning("Não foi possível liberar o bloqueio interno de consulta: {ErrorType}", ex.GetType().Name);
+            }
+        }
+    }
 })
 .DisableAntiforgery()
 .RequireRateLimiting("sefaz")
 .WithMetadata(new RequestSizeLimitAttribute(2_100_000), new RequestFormLimitsAttribute { MultipartBodyLengthLimit = 2_100_000 });
-
 app.Run();
 
 static string Digits(string? value) => FiscalRules.Digits(value);
