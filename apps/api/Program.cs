@@ -1,3 +1,4 @@
+using NFEDanfe;
 using ConsultaNotas.Api;
 using System.IO.Compression;
 using System.Security.Cryptography;
@@ -117,6 +118,30 @@ app.MapPost("/api/nfe/consultar-chave", async (HttpRequest request, IConfigurati
 .WithMetadata(new RequestSizeLimitAttribute(2_100_000), new RequestFormLimitsAttribute { MultipartBodyLengthLimit = 2_100_000 });
 
 
+
+
+app.MapPost("/api/nfe/danfe", async (HttpRequest request, CancellationToken ct) =>
+{
+    using var reader = new StreamReader(request.Body, Encoding.UTF8);
+    var xml = await reader.ReadToEndAsync(ct);
+    if (string.IsNullOrWhiteSpace(xml) || xml.Length > 10_000_000)
+        return Results.BadRequest(new { erro = "Envie um XML autorizado de até 10 MB." });
+    if (!FiscalRules.IsAuthorizedNfeXml(xml))
+        return Results.BadRequest(new { erro = "O XML precisa ser uma NF-e autorizada (nfeProc com protocolo e cStat 100)." });
+    try
+    {
+        await using var output = new MemoryStream();
+        DanfeGenerator.GenerateFromXmlContent(xml, output);
+        return Results.File(output.ToArray(), "application/pdf", "DANFE.pdf");
+    }
+    catch (Exception ex) when (ex is not OperationCanceledException)
+    {
+        app.Logger.LogWarning("Falha ao gerar DANFE para XML autorizado: {ErrorType}", ex.GetType().Name);
+        return Results.BadRequest(new { erro = "Não foi possível gerar o DANFE. Verifique se o XML autorizado está completo e no leiaute esperado." });
+    }
+})
+.Accepts<string>("application/xml")
+.Produces(StatusCodes.Status200OK, contentType: "application/pdf");
 
 app.MapPost("/api/nfe/consultar-situacao", async (HttpRequest request, IConfiguration config, CancellationToken ct) =>
 {
