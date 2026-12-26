@@ -5,6 +5,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Xml;
 using System.Xml.Linq;
+using System.Threading.RateLimiting;
 using Microsoft.AspNetCore.Mvc;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -13,9 +14,20 @@ builder.Services.AddCors(options => options.AddDefaultPolicy(policy =>
     var origins = builder.Configuration.GetSection("Cors:Origins").Get<string[]>() ?? ["http://localhost:3000"];
     policy.WithOrigins(origins).AllowAnyHeader().AllowAnyMethod();
 }));
+builder.Services.AddRateLimiter(options =>
+{
+    options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    options.AddConcurrencyLimiter("sefaz", limiter =>
+    {
+        limiter.PermitLimit = 4;
+        limiter.QueueLimit = 0;
+        limiter.QueueProcessingOrder = QueueProcessingOrder.OldestFirst;
+    });
+});
 builder.Services.AddHealthChecks();
 var app = builder.Build();
 app.UseCors();
+app.UseRateLimiter();
 app.MapHealthChecks("/health");
 
 app.MapPost("/api/nfe/consultar-chave", async (HttpRequest request, IConfiguration config, CancellationToken ct) =>
@@ -44,8 +56,6 @@ app.MapPost("/api/nfe/consultar-chave", async (HttpRequest request, IConfigurati
 
         var cnpj = ExtractCnpj(certificate);
         if (cnpj is null) return Results.BadRequest(new { erro = "Não foi possível identificar o CNPJ no certificado. Utilize um certificado e-CNPJ A1." });
-        // O CNPJ do certificado identifica o ator que consulta (emitente, destinatário,
-        // transportador ou terceiro autorizado). A SEFAZ valida o vínculo com a NF-e.
 
         var environment = config["Sefaz:Environment"]?.ToLowerInvariant() ?? "homologacao";
         var production = environment == "producao";
@@ -62,11 +72,12 @@ app.MapPost("/api/nfe/consultar-chave", async (HttpRequest request, IConfigurati
         using var content = new StringContent(requestXml, Encoding.UTF8, "text/xml");
         content.Headers.Add("SOAPAction", "\"http://www.portalfiscal.inf.br/nfe/wsdl/NFeDistribuicaoDFe/nfeDistDFeInteresse\"");
         using var response = await client.PostAsync(endpointUri, content, ct);
-        var responseText = await response.Content.ReadAsStringAsync(ct);
+        var responseText = await ReadLimitedAsync(response.Content, 20_000_000, ct);
         if (!response.IsSuccessStatusCode)
             return Results.Problem(title: "A SEFAZ recusou a comunicação.", detail: $"HTTP {(int)response.StatusCode}.", statusCode: 502);
         var parsed = ParseResponse(responseText);
-        return Results.Ok(new {
+        return Results.Ok(new
+        {
             ambiente = production ? "producao" : "homologacao",
             chave = key,
             cStat = parsed.Status,
@@ -92,10 +103,16 @@ app.MapPost("/api/nfe/consultar-chave", async (HttpRequest request, IConfigurati
     }
     catch (InvalidDataException)
     {
-        return Results.Problem(title: "A SEFAZ retornou um documento compactado inválido.", statusCode: 502);
+        return Results.Problem(title: "A SEFAZ retornou um documento compactado inválido ou acima do limite permitido.", statusCode: 502);
     }
-}).DisableAntiforgery()
-  .WithMetadata(new RequestSizeLimitAttribute(2_100_000), new RequestFormLimitsAttribute { MultipartBodyLengthLimit = 2_100_000 });
+    catch (InvalidOperationException)
+    {
+        return Results.Problem(title: "A resposta da SEFAZ excedeu os limites de processamento.", statusCode: 502);
+    }
+})
+.DisableAntiforgery()
+.RequireRateLimiting("sefaz")
+.WithMetadata(new RequestSizeLimitAttribute(2_100_000), new RequestFormLimitsAttribute { MultipartBodyLengthLimit = 2_100_000 });
 
 app.Run();
 
@@ -113,7 +130,6 @@ static bool IsValidAccessKey(string key)
 
 static string? ExtractCnpj(X509Certificate2 certificate)
 {
-    // Certificados e-CNPJ podem apresentar o identificador com pontuação.
     var subject = certificate.Subject;
     var candidates = Regex.Matches(subject, @"(?<!\d)(?:\d[./\s-]?){14}(?!\d)");
     foreach (Match match in candidates)
@@ -155,9 +171,38 @@ static string BuildSoapRequest(string tpAmb, string cnpj, string key) => $"""
 </soap:Envelope>
 """;
 
+static async Task<string> ReadLimitedAsync(HttpContent content, int maxBytes, CancellationToken ct)
+{
+    await using var input = await content.ReadAsStreamAsync(ct);
+    await using var output = new MemoryStream();
+    var buffer = new byte[81920];
+    int read;
+    while ((read = await input.ReadAsync(buffer, ct)) > 0)
+    {
+        if (output.Length + read > maxBytes)
+            throw new InvalidOperationException("Resposta acima do limite.");
+        await output.WriteAsync(buffer.AsMemory(0, read), ct);
+    }
+    return Encoding.UTF8.GetString(output.ToArray());
+}
+
+static XDocument ParseXmlSafely(string xml)
+{
+    var settings = new XmlReaderSettings
+    {
+        DtdProcessing = DtdProcessing.Prohibit,
+        XmlResolver = null,
+        MaxCharactersInDocument = 20_000_000,
+        MaxCharactersFromEntities = 0
+    };
+    using var textReader = new StringReader(xml);
+    using var reader = XmlReader.Create(textReader, settings);
+    return XDocument.Load(reader);
+}
+
 static (string Status, string Reason, List<object> Documents) ParseResponse(string xml)
 {
-    var document = XDocument.Parse(xml);
+    var document = ParseXmlSafely(xml);
     var status = document.Descendants().FirstOrDefault(x => x.Name.LocalName == "cStat")?.Value ?? "000";
     var reason = document.Descendants().FirstOrDefault(x => x.Name.LocalName == "xMotivo")?.Value ?? "Retorno sem motivo informado.";
     var documents = new List<object>();
@@ -167,12 +212,21 @@ static (string Status, string Reason, List<object> Documents) ParseResponse(stri
         using var input = new MemoryStream(compressed);
         using var gzip = new GZipStream(input, CompressionMode.Decompress);
         using var output = new MemoryStream();
-        gzip.CopyTo(output);
+        var buffer = new byte[81920];
+        int read;
+        while ((read = gzip.Read(buffer, 0, buffer.Length)) > 0)
+        {
+            if (output.Length + read > 10_000_000)
+                throw new InvalidDataException("Documento descompactado acima do limite.");
+            output.Write(buffer, 0, read);
+        }
         var fiscalXml = Encoding.UTF8.GetString(output.ToArray());
-        XDocument.Parse(fiscalXml);
+        _ = ParseXmlSafely(fiscalXml);
         var nsu = item.Attribute("NSU")?.Value ?? "documento";
         var schema = item.Attribute("schema")?.Value ?? "documento";
-        documents.Add(new { nsu, schema, xml = fiscalXml, fileName = $"NFe-{nsu}.xml" });
+        documents.Add(new { nsu, schema, xml = fiscalXml, fileName = $"{SafeFilePart(schema)}-{nsu}.xml" });
     }
     return (status, reason, documents);
 }
+
+static string SafeFilePart(string value) => Regex.Replace(value, @"[^A-Za-z0-9_-]", "_");
