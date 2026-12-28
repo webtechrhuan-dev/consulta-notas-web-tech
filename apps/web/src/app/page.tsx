@@ -1,8 +1,9 @@
 "use client";
 
 import { FormEvent, useEffect, useRef, useState } from "react";
+import JSZip from "jszip";
 
-type FiscalDocument = { nsu: string; schema: string; xml: string; fileName: string };
+type FiscalDocument = { nsu: string; schema: string; xml: string; fileName: string; cnpj?: string };
 type DistributionResult = { ambiente: string; cnpj: string; cStat: string; xMotivo: string; ultNSU: string; maxNSU: string; documentos: FiscalDocument[]; proximaConsultaEm?: string | null };
 type ProtocolResult = { ambiente: string; chave: string; cStat: string; xMotivo: string; protocolo?: string; uf: string };
 
@@ -29,6 +30,10 @@ export default function Home() {
   const [issuedXml, setIssuedXml] = useState<File | null>(null);
   const [issuedXmlText, setIssuedXmlText] = useState("");
   const [pdfBusy, setPdfBusy] = useState<string | null>(null);
+  const [sessionDocuments, setSessionDocuments] = useState<FiscalDocument[]>([]);
+  const [documentFilter, setDocumentFilter] = useState<"todos" | "completos" | "eventos">("todos");
+  const [documentSearch, setDocumentSearch] = useState("");
+  const [zipBusy, setZipBusy] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -38,6 +43,14 @@ export default function Home() {
   }, [cooldownSeconds > 0]);
 
   const cooldownLabel = `${String(Math.floor(cooldownSeconds / 60)).padStart(2, "0")}:${String(cooldownSeconds % 60).padStart(2, "0")}`;
+  const completeDocumentCount = sessionDocuments.filter(doc => xmlIsFullNfe(doc.xml)).length;
+  const sessionFilteredDocuments = sessionDocuments.filter(doc => {
+    const complete = xmlIsFullNfe(doc.xml);
+    const matchesType = documentFilter === "todos" || (documentFilter === "completos" ? complete : !complete);
+    const term = documentSearch.trim().toLocaleLowerCase();
+    const matchesSearch = !term || `${doc.cnpj ?? ""} ${doc.nsu} ${doc.schema} ${doc.fileName}`.toLocaleLowerCase().includes(term);
+    return matchesType && matchesSearch;
+  });
 
   function resetResults() { setError(""); setDistribution(null); setProtocol(null); setIssuedXmlText(""); }
 
@@ -64,7 +77,13 @@ export default function Home() {
         if (remaining > 0) setCooldownSeconds(remaining);
       }
       if (digits(result.cnpj) !== cnpj) throw new Error("O CNPJ informado não corresponde ao certificado selecionado.");
-      setDistribution(result);
+      const documents = result.documentos.map(doc => ({ ...doc, cnpj: result.cnpj }));
+      setDistribution({ ...result, documentos: documents });
+      setSessionDocuments(current => {
+        const merged = new Map(current.map(doc => [`${doc.cnpj}:${doc.nsu}`, doc]));
+        documents.forEach(doc => merged.set(`${doc.cnpj}:${doc.nsu}`, doc));
+        return [...merged.values()].sort((a, b) => (a.cnpj ?? "").localeCompare(b.cnpj ?? "") || a.nsu.localeCompare(b.nsu));
+      });
       setPassword("");
       if (result.cStat === "656")
         throw new Error("A SEFAZ aplicou bloqueio por consumo indevido. O NSU retornado foi preservado no controle central. Aguarde o prazo informado antes de consultar novamente.");
@@ -103,6 +122,22 @@ export default function Home() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a"); a.href = url; a.download = doc.fileName || "NFe.xml"; a.click();
     URL.revokeObjectURL(url);
+  }
+
+  async function downloadSessionZip() {
+    if (!sessionFilteredDocuments.length) return;
+    setZipBusy(true); setError("");
+    try {
+      const zip = new JSZip();
+      sessionFilteredDocuments.forEach(doc => {
+        zip.folder(doc.cnpj || "CNPJ")?.file(doc.fileName || `${doc.nsu}.xml`, doc.xml);
+      });
+      const blob = await zip.generateAsync({ type: "blob" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a"); a.href = url; a.download = `consulta-notas-${new Date().toISOString().slice(0, 10)}.zip`; a.click();
+      URL.revokeObjectURL(url);
+    } catch { setError("Não foi possível montar o arquivo ZIP. Tente novamente."); }
+    finally { setZipBusy(false); }
   }
 
   async function downloadDanfe(xml: string, name: string) {
@@ -194,6 +229,27 @@ export default function Home() {
           return <div className="document" key={doc.nsu + i}><div><b>{doc.schema}</b><small>NSU {doc.nsu} · {full ? "XML completo autorizado" : "Resumo/evento fiscal"}</small></div><div className="actions"><button type="button" onClick={() => downloadXml(doc)}>Baixar XML</button>{full && <button type="button" disabled={pdfBusy !== null} onClick={() => downloadDanfe(doc.xml, doc.fileName)}>{pdfBusy === doc.fileName ? "Gerando..." : "DANFE PDF"}</button>}</div></div>;
         })}</div> : <p className="no-doc">Nenhum documento novo foi disponibilizado nesta consulta.</p>}
         {distribution.cStat === "137" && <p className="danfe-note">A SEFAZ não encontrou novos documentos para este CNPJ neste momento.</p>}
+      </section>}
+
+      {sessionDocuments.length > 0 && <section className="result workspace">
+        <div className="workspace-heading"><div><span className="overline">CENTRAL DE DOCUMENTOS</span><h2>Notas desta sessão</h2><p>Documentos reunidos durante esta sessão do navegador. Nada é salvo como histórico permanente.</p></div><button type="button" className="clear-session" onClick={() => setSessionDocuments([])}>Limpar sessão</button></div>
+        <div className="document-stats">
+          <div><strong>{sessionDocuments.length}</strong><span>Documentos</span></div>
+          <div><strong>{completeDocumentCount}</strong><span>XML completos</span></div>
+          <div><strong>{sessionDocuments.length - completeDocumentCount}</strong><span>Resumos/eventos</span></div>
+        </div>
+        <div className="workspace-tools">
+          <input className="text-input" value={documentSearch} onChange={e => setDocumentSearch(e.target.value)} placeholder="Filtrar por CNPJ, NSU ou tipo..." aria-label="Filtrar documentos da sessão" />
+          <select className="text-input" value={documentFilter} onChange={e => setDocumentFilter(e.target.value as typeof documentFilter)} aria-label="Tipo de documento">
+            <option value="todos">Todos os documentos</option><option value="completos">Somente XML completos</option><option value="eventos">Resumos e eventos</option>
+          </select>
+          <button type="button" className="button zip-button" disabled={!sessionFilteredDocuments.length || zipBusy} onClick={downloadSessionZip}>{zipBusy ? "Compactando..." : `Baixar ${sessionFilteredDocuments.length} XML(s) em ZIP`}</button>
+        </div>
+        <div className="documents">{sessionFilteredDocuments.map((doc, index) => {
+          const full = xmlIsFullNfe(doc.xml);
+          return <div className="document" key={`${doc.cnpj}-${doc.nsu}-${index}`}><div><b>{doc.schema}</b><small>CNPJ {doc.cnpj} · NSU {doc.nsu} · {full ? "XML completo autorizado" : "Resumo/evento fiscal"}</small></div><div className="actions"><button type="button" onClick={() => downloadXml(doc)}>XML</button>{full && <button type="button" disabled={pdfBusy !== null} onClick={() => downloadDanfe(doc.xml, doc.fileName)}>{pdfBusy === doc.fileName ? "Gerando..." : "DANFE PDF"}</button>}</div></div>;
+        })}</div>
+        {!sessionFilteredDocuments.length && <p className="no-doc">Nenhum documento corresponde ao filtro informado.</p>}
       </section>}
 
       <div className="footnote"><span>WEB TECH</span><span>Uso interno da equipe Web Tech</span></div>
