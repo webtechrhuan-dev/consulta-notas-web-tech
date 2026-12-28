@@ -18,7 +18,6 @@ const parseFiscalMetadata = (xml: string) => {
     const infNfe = nodes.find(node => node.localName === "infNFe");
     const rawKey = value(["chNFe"]) || infNfe?.getAttribute("Id") || "";
     const rawDate = value(["dhEmi", "dEmi"]);
-    const parsedDate = rawDate ? new Date(rawDate) : null;
     return {
       key: rawKey.replace(/^NFe/i, "").replace(/\D/g, ""),
       date: rawDate.slice(0, 10).match(/^\d{4}-\d{2}-\d{2}$/) ? rawDate.slice(0, 10) : ""
