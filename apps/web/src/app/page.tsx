@@ -34,6 +34,7 @@ export default function Home() {
   const [sessionDocuments, setSessionDocuments] = useState<FiscalDocument[]>([]);
   const [documentFilter, setDocumentFilter] = useState<"todos" | "completos" | "eventos">("todos");
   const [documentSearch, setDocumentSearch] = useState("");
+  const [selectedDocumentKeys, setSelectedDocumentKeys] = useState<string[]>([]);
   const [zipBusy, setZipBusy] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
 
@@ -45,6 +46,7 @@ export default function Home() {
 
   const cooldownLabel = `${String(Math.floor(cooldownSeconds / 60)).padStart(2, "0")}:${String(cooldownSeconds % 60).padStart(2, "0")}`;
   const completeDocumentCount = sessionDocuments.filter(doc => xmlIsFullNfe(doc.xml)).length;
+  const documentKey = (doc: FiscalDocument) => `${doc.cnpj ?? ""}:${doc.nsu}`;
   const sessionFilteredDocuments = sessionDocuments.filter(doc => {
     const complete = xmlIsFullNfe(doc.xml);
     const matchesType = documentFilter === "todos" || (documentFilter === "completos" ? complete : !complete);
@@ -156,13 +158,16 @@ export default function Home() {
     URL.revokeObjectURL(url);
   }
 
-  async function downloadSessionZip() {
-    if (!sessionFilteredDocuments.length) return;
+  async function downloadSessionZip(documents: FiscalDocument[] = sessionFilteredDocuments) {
+    if (!documents.length) return;
     setZipBusy(true); setError("");
     try {
       const zip = new JSZip();
-      sessionFilteredDocuments.forEach(doc => {
-        zip.folder(doc.cnpj || "CNPJ")?.file(doc.fileName || `${doc.nsu}.xml`, doc.xml);
+      documents.forEach(doc => {
+        const safeCnpj = digits(doc.cnpj || "") || "CNPJ";
+        const originalName = (doc.fileName || "NFe.xml").replace(/[\\\\/:*?"<>|]/g, "_");
+        const extension = originalName.toLowerCase().endsWith(".xml") ? "" : ".xml";
+        zip.folder(safeCnpj)?.file(`${doc.nsu}-${originalName}${extension}`, doc.xml);
       });
       const blob = await zip.generateAsync({ type: "blob" });
       const url = URL.createObjectURL(blob);
@@ -276,11 +281,17 @@ export default function Home() {
           <select className="text-input" value={documentFilter} onChange={e => setDocumentFilter(e.target.value as typeof documentFilter)} aria-label="Tipo de documento">
             <option value="todos">Todos os documentos</option><option value="completos">Somente XML completos</option><option value="eventos">Resumos e eventos</option>
           </select>
-          <button type="button" className="button zip-button" disabled={!sessionFilteredDocuments.length || zipBusy} onClick={downloadSessionZip}>{zipBusy ? "Compactando..." : `Baixar ${sessionFilteredDocuments.length} XML(s) em ZIP`}</button>
+          <button type="button" className="button zip-button" disabled={!sessionFilteredDocuments.length || zipBusy} onClick={() => downloadSessionZip()}>{zipBusy ? "Compactando..." : `Baixar todos (${sessionFilteredDocuments.length})`}</button>
+        </div>
+        <div className="selection-toolbar">
+          <label><input type="checkbox" checked={sessionFilteredDocuments.length > 0 && sessionFilteredDocuments.every(doc => selectedDocumentKeys.includes(documentKey(doc)))} onChange={event => setSelectedDocumentKeys(current => event.target.checked ? [...new Set([...current, ...sessionFilteredDocuments.map(documentKey)])] : current.filter(key => !sessionFilteredDocuments.some(doc => documentKey(doc) === key)))} /> Selecionar todos os filtrados</label>
+          <span>{sessionFilteredDocuments.filter(doc => selectedDocumentKeys.includes(documentKey(doc))).length} selecionado(s)</span>
+          <button type="button" disabled={!sessionFilteredDocuments.some(doc => selectedDocumentKeys.includes(documentKey(doc))) || zipBusy} onClick={() => downloadSessionZip(sessionFilteredDocuments.filter(doc => selectedDocumentKeys.includes(documentKey(doc))))}>Baixar selecionados em ZIP</button>
         </div>
         <div className="documents">{sessionFilteredDocuments.map((doc, index) => {
           const full = xmlIsFullNfe(doc.xml);
-          return <div className="document" key={`${doc.cnpj}-${doc.nsu}-${index}`}><div><b>{doc.schema}</b><small>CNPJ {doc.cnpj} · NSU {doc.nsu} · {full ? "XML completo autorizado" : "Resumo/evento fiscal"}</small></div><div className="actions"><button type="button" onClick={() => downloadXml(doc)}>XML</button>{full && <button type="button" disabled={pdfBusy !== null} onClick={() => downloadDanfe(doc.xml, doc.fileName)}>{pdfBusy === doc.fileName ? "Gerando..." : "DANFE PDF"}</button>}</div></div>;
+          const key = documentKey(doc);
+          return <div className="document" key={`${doc.cnpj}-${doc.nsu}-${index}`}><label className="document-select"><input type="checkbox" checked={selectedDocumentKeys.includes(key)} onChange={event => setSelectedDocumentKeys(current => event.target.checked ? [...new Set([...current, key])] : current.filter(item => item !== key))} aria-label={`Selecionar documento NSU ${doc.nsu}`} /></label><div><b>{doc.schema}</b><small>CNPJ {doc.cnpj} · NSU {doc.nsu} · {full ? "XML completo autorizado" : "Resumo/evento fiscal"}</small></div><div className="actions"><button type="button" onClick={() => downloadXml(doc)}>XML</button>{full && <button type="button" disabled={pdfBusy !== null} onClick={() => downloadDanfe(doc.xml, doc.fileName)}>{pdfBusy === doc.fileName ? "Gerando..." : "DANFE PDF"}</button>}</div></div>;
         })}</div>
         {!sessionFilteredDocuments.length && <p className="no-doc">Nenhum documento corresponde ao filtro informado.</p>}
       </section>}
