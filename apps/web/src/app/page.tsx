@@ -20,8 +20,8 @@ const parseFiscalMetadata = (xml: string) => {
     const rawDate = value(["dhEmi", "dEmi"]);
     const parsedDate = rawDate ? new Date(rawDate) : null;
     return {
-      key: rawKey.replace(/^NFe/i, "").replace(/\\D/g, ""),
-      date: parsedDate && !Number.isNaN(parsedDate.getTime()) ? parsedDate.toISOString().slice(0, 10) : ""
+      key: rawKey.replace(/^NFe/i, "").replace(/\D/g, ""),
+      date: rawDate.slice(0, 10).match(/^\d{4}-\d{2}-\d{2}$/) ? rawDate.slice(0, 10) : ""
     };
   } catch {
     return { key: "", date: "" };
