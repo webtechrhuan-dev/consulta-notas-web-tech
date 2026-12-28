@@ -93,3 +93,43 @@ public class DistributionNsuPolicyTests
         Assert.False(DistributionNsuPolicy.IsValidNsuPair("100", "000000000000100"));
     }
 }
+
+
+public class SefazKeyQueryLimitTests
+{
+    [Theory]
+    [InlineData(0, false)]
+    [InlineData(19, false)]
+    [InlineData(20, true)]
+    [InlineData(21, true)]
+    public void Limit_IsReachedAtTwentyRequests(long count, bool expected)
+    {
+        Assert.Equal(expected, SefazKeyQueryLimit.IsReached(count));
+    }
+
+    [Fact]
+    public void RetryAt_IsOneHourAfterOldestRequest()
+    {
+        var now = new DateTimeOffset(2026, 12, 28, 12, 30, 0, TimeSpan.Zero);
+        var oldest = now.AddMinutes(-45);
+
+        Assert.Equal(oldest.AddHours(1), SefazKeyQueryLimit.GetRetryAt(oldest, now));
+    }
+
+    [Fact]
+    public void RetryAt_NeverReturnsTimeInThePast()
+    {
+        var now = new DateTimeOffset(2026, 12, 28, 12, 30, 0, TimeSpan.Zero);
+        var oldest = now.AddHours(-2);
+
+        Assert.Equal(now, SefazKeyQueryLimit.GetRetryAt(oldest, now));
+    }
+
+    [Fact]
+    public void RetryAt_UsesOneHourWhenThereIsNoOldestRequest()
+    {
+        var now = new DateTimeOffset(2026, 12, 28, 12, 30, 0, TimeSpan.Zero);
+
+        Assert.Equal(now.AddHours(1), SefazKeyQueryLimit.GetRetryAt(null, now));
+    }
+}
