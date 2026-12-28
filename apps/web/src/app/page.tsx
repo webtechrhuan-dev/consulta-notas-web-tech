@@ -270,7 +270,7 @@ export default function Home() {
       </section>}
 
       {sessionDocuments.length > 0 && <section className="result workspace">
-        <div className="workspace-heading"><div><span className="overline">CENTRAL DE DOCUMENTOS</span><h2>Notas desta sessão</h2><p>Documentos reunidos durante esta sessão do navegador. Nada é salvo como histórico permanente.</p></div><button type="button" className="clear-session" onClick={() => setSessionDocuments([])}>Limpar sessão</button></div>
+        <div className="workspace-heading"><div><span className="overline">CENTRAL DE DOCUMENTOS</span><h2>Notas desta sessão</h2><p>Documentos reunidos durante esta sessão do navegador. Nada é salvo como histórico permanente.</p></div><button type="button" className="clear-session" onClick={() => { setSessionDocuments([]); setSelectedDocumentKeys([]); }}>Limpar sessão</button></div>
         <div className="document-stats">
           <div><strong>{sessionDocuments.length}</strong><span>Documentos</span></div>
           <div><strong>{completeDocumentCount}</strong><span>XML completos</span></div>
