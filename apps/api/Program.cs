@@ -69,6 +69,59 @@ app.MapPost("/api/nfe/consultar-chave", async (HttpRequest request, IConfigurati
         if (!Uri.TryCreate(endpoint, UriKind.Absolute, out var endpointUri) || endpointUri.Scheme != Uri.UriSchemeHttps)
             return Results.Problem(title: "Endpoint da SEFAZ não configurado corretamente.", statusCode: 503);
 
+        // consChNFe: limite de até 20 consultas por CNPJ em uma janela móvel de 1 hora.
+        // O controle é persistente no PostgreSQL e compartilhado entre instâncias e usuários.
+        var rateLimitConnectionString = NormalizePostgresConnectionString(config.GetConnectionString("NsuDatabase"));
+        if (string.IsNullOrWhiteSpace(rateLimitConnectionString))
+            return Results.Problem(title: "Controle de consultas não configurado.", detail: "O limitador centralizado por CNPJ não está disponível; a consulta foi interrompida para evitar consumo indevido na SEFAZ.", statusCode: 503);
+
+        await using (var rateDb = new NpgsqlConnection(rateLimitConnectionString))
+        {
+            await rateDb.OpenAsync(ct);
+            await using var rateTx = await rateDb.BeginTransactionAsync(ct);
+            await using (var lockCommand = new NpgsqlCommand("SELECT pg_advisory_xact_lock(hashtextextended(@cnpj, 0))", rateDb, rateTx))
+            {
+                lockCommand.Parameters.AddWithValue("cnpj", cnpj);
+                await lockCommand.ExecuteNonQueryAsync(ct);
+            }
+
+            await using var countCommand = new NpgsqlCommand("""
+                SELECT COUNT(*), MIN(requested_at)
+                FROM public.sefaz_key_query_attempts
+                WHERE cnpj = @cnpj
+                  AND requested_at > now() - interval '1 hour'
+                """, rateDb, rateTx);
+            countCommand.Parameters.AddWithValue("cnpj", cnpj);
+            await using var countReader = await countCommand.ExecuteReaderAsync(ct);
+            await countReader.ReadAsync(ct);
+            var requestsInWindow = countReader.GetInt64(0);
+            var oldestRequest = countReader.IsDBNull(1) ? (DateTimeOffset?)null : countReader.GetFieldValue<DateTimeOffset>(1);
+            await countReader.CloseAsync();
+
+            if (requestsInWindow >= 20)
+            {
+                var retryAt = oldestRequest?.AddHours(1) ?? DateTimeOffset.UtcNow.AddHours(1);
+                var seconds = Math.Max(1, (int)Math.Ceiling((retryAt - DateTimeOffset.UtcNow).TotalSeconds));
+                return Results.Json(new
+                {
+                    erro = "Limite de 20 consultas por CNPJ na última hora atingido. Aguarde antes de consultar novamente.",
+                    bloqueadoAte = retryAt,
+                    segundosRestantes = seconds,
+                    consultasNaUltimaHora = requestsInWindow
+                }, statusCode: StatusCodes.Status429TooManyRequests);
+            }
+
+            await using (var recordCommand = new NpgsqlCommand("""
+                INSERT INTO public.sefaz_key_query_attempts (cnpj, requested_at)
+                VALUES (@cnpj, now())
+                """, rateDb, rateTx))
+            {
+                recordCommand.Parameters.AddWithValue("cnpj", cnpj);
+                await recordCommand.ExecuteNonQueryAsync(ct);
+            }
+            await rateTx.CommitAsync(ct);
+        }
+
         var requestXml = BuildSoapRequest(production ? "1" : "2", cnpj, key);
         using var handler = new HttpClientHandler { ClientCertificateOptions = ClientCertificateOption.Manual };
         handler.ClientCertificates.Add(certificate);
