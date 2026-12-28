@@ -1,7 +1,7 @@
 name: Build ConsultaNotas
 on:
   push:
-    branches: [main, rewrite/consulta-notas-interna]
+    branches: [main, rewrite/consulta-notas-interna, 'feature/**']
   pull_request:
     branches: [main]
 jobs:
