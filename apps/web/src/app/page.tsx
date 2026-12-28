@@ -9,6 +9,24 @@ type ProtocolResult = { ambiente: string; chave: string; cStat: string; xMotivo:
 
 const API = (process.env.NEXT_PUBLIC_API_URL ?? "").replace(/\/$/, "");
 const digits = (value: string) => value.replace(/\D/g, "");
+const parseFiscalMetadata = (xml: string) => {
+  try {
+    const doc = new DOMParser().parseFromString(xml, "application/xml");
+    if (doc.querySelector("parsererror")) return { key: "", date: "" };
+    const nodes = Array.from(doc.getElementsByTagName("*"));
+    const value = (names: string[]) => nodes.find(node => names.includes(node.localName))?.textContent?.trim() ?? "";
+    const infNfe = nodes.find(node => node.localName === "infNFe");
+    const rawKey = value(["chNFe"]) || infNfe?.getAttribute("Id") || "";
+    const rawDate = value(["dhEmi", "dEmi"]);
+    const parsedDate = rawDate ? new Date(rawDate) : null;
+    return {
+      key: rawKey.replace(/^NFe/i, "").replace(/\\D/g, ""),
+      date: parsedDate && !Number.isNaN(parsedDate.getTime()) ? parsedDate.toISOString().slice(0, 10) : ""
+    };
+  } catch {
+    return { key: "", date: "" };
+  }
+};
 const xmlIsFullNfe = (xml: string) => {
   const doc = new DOMParser().parseFromString(xml, "application/xml");
   return !doc.querySelector("parsererror") && doc.documentElement.localName === "nfeProc" &&
@@ -34,6 +52,8 @@ export default function Home() {
   const [sessionDocuments, setSessionDocuments] = useState<FiscalDocument[]>([]);
   const [documentFilter, setDocumentFilter] = useState<"todos" | "completos" | "eventos">("todos");
   const [documentSearch, setDocumentSearch] = useState("");
+  const [dateFrom, setDateFrom] = useState("");
+  const [dateTo, setDateTo] = useState("");
   const [selectedDocumentKeys, setSelectedDocumentKeys] = useState<string[]>([]);
   const [zipBusy, setZipBusy] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
@@ -51,8 +71,11 @@ export default function Home() {
     const complete = xmlIsFullNfe(doc.xml);
     const matchesType = documentFilter === "todos" || (documentFilter === "completos" ? complete : !complete);
     const term = documentSearch.trim().toLocaleLowerCase();
-    const matchesSearch = !term || `${doc.cnpj ?? ""} ${doc.nsu} ${doc.schema} ${doc.fileName}`.toLocaleLowerCase().includes(term);
-    return matchesType && matchesSearch;
+    const metadata = parseFiscalMetadata(doc.xml);
+    const matchesSearch = !term || `${doc.cnpj ?? ""} ${doc.nsu} ${doc.schema} ${doc.fileName} ${metadata.key}`.toLocaleLowerCase().includes(term);
+    const matchesFrom = !dateFrom || (metadata.date !== "" && metadata.date >= dateFrom);
+    const matchesTo = !dateTo || (metadata.date !== "" && metadata.date <= dateTo);
+    return matchesType && matchesSearch && matchesFrom && matchesTo;
   });
 
   function resetResults() { setError(""); setDistribution(null); setProtocol(null); setIssuedXmlText(""); }
@@ -277,7 +300,9 @@ export default function Home() {
           <div><strong>{sessionDocuments.length - completeDocumentCount}</strong><span>Resumos/eventos</span></div>
         </div>
         <div className="workspace-tools">
-          <input className="text-input" value={documentSearch} onChange={e => setDocumentSearch(e.target.value)} placeholder="Filtrar por CNPJ, NSU ou tipo..." aria-label="Filtrar documentos da sessão" />
+          <input className="text-input" value={documentSearch} onChange={e => setDocumentSearch(e.target.value)} placeholder="Filtrar por CNPJ, chave, NSU ou tipo..." aria-label="Filtrar documentos da sessão" />
+          <input className="text-input" type="date" value={dateFrom} onChange={e => setDateFrom(e.target.value)} aria-label="Data inicial dos documentos" title="Data inicial" />
+          <input className="text-input" type="date" value={dateTo} min={dateFrom || undefined} onChange={e => setDateTo(e.target.value)} aria-label="Data final dos documentos" title="Data final" />
           <select className="text-input" value={documentFilter} onChange={e => setDocumentFilter(e.target.value as typeof documentFilter)} aria-label="Tipo de documento">
             <option value="todos">Todos os documentos</option><option value="completos">Somente XML completos</option><option value="eventos">Resumos e eventos</option>
           </select>
