@@ -32,7 +32,7 @@ builder.Services.AddHealthChecks();
 var app = builder.Build();
 app.UseCors();
 app.UseRateLimiter();
-app.MapHealthChecks("/health");
+app.MapGet("/health", () => Results.Ok(new { status = "healthy" }));
 
 app.MapPost("/api/nfe/consultar-chave", async (HttpRequest request, IConfiguration config, CancellationToken ct) =>
 {
