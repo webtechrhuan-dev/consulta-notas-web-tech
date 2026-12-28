@@ -23,6 +23,7 @@ export default function Home() {
   const [certificate, setCertificate] = useState<File | null>(null);
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
+  const [distributionProgress, setDistributionProgress] = useState("");
   const [cooldownSeconds, setCooldownSeconds] = useState(0);
   const [error, setError] = useState("");
   const [distribution, setDistribution] = useState<DistributionResult | null>(null);
@@ -55,40 +56,71 @@ export default function Home() {
   function resetResults() { setError(""); setDistribution(null); setProtocol(null); setIssuedXmlText(""); }
 
   async function queryReceived(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault(); resetResults(); setBusy(true);
+    event.preventDefault(); resetResults(); setBusy(true); setDistributionProgress("Preparando consulta...");
     try {
       if (!API) throw new Error("API não configurada. Defina NEXT_PUBLIC_API_URL.");
       if (cnpj.length !== 14) throw new Error("Informe o CNPJ do certificado com 14 dígitos.");
       if (!certificate || !password) throw new Error("Selecione o certificado A1 e informe a senha.");
-      const data = new FormData();
-      data.append("cnpj", cnpj);
-      data.append("certificado", certificate);
-      data.append("senha", password);
-      const response = await fetch(API + "/api/nfe/distribuir", { method: "POST", body: data });
-      const body = await response.json().catch(() => null);
-      if (!response.ok) {
-        if (response.status === 429 && Number.isFinite(Number(body?.segundosRestantes)))
-          setCooldownSeconds(Math.max(0, Number(body.segundosRestantes)));
-        throw new Error(body?.erro || body?.detail || body?.title || "Falha ao consultar distribuição.");
+
+      let finalResult: DistributionResult | null = null;
+      const collected = new Map<string, FiscalDocument>();
+      const maxBatches = 5;
+      for (let batch = 1; batch <= maxBatches; batch++) {
+        setDistributionProgress(batch === 1
+          ? "Consultando distribuição na SEFAZ..."
+          : `Buscando próximo lote (${batch}/${maxBatches})...`);
+        const data = new FormData();
+        data.append("cnpj", cnpj);
+        data.append("certificado", certificate);
+        data.append("senha", password);
+        const response = await fetch(API + "/api/nfe/distribuir", { method: "POST", body: data });
+        const body = await response.json().catch(() => null);
+        if (!response.ok) {
+          if (response.status === 429 && Number.isFinite(Number(body?.segundosRestantes)))
+            setCooldownSeconds(Math.max(0, Number(body.segundosRestantes)));
+          throw new Error(body?.erro || body?.detail || body?.title || "Falha ao consultar distribuição.");
+        }
+
+        const result = body as DistributionResult;
+        if (digits(result.cnpj) !== cnpj)
+          throw new Error("O CNPJ informado não corresponde ao certificado selecionado.");
+        if (result.proximaConsultaEm) {
+          const remaining = Math.ceil((new Date(result.proximaConsultaEm).getTime() - Date.now()) / 1000);
+          if (remaining > 0) setCooldownSeconds(remaining);
+        }
+        result.documentos.forEach(doc => {
+          const document = { ...doc, cnpj: result.cnpj };
+          collected.set(`${document.cnpj}:${document.nsu}`, document);
+        });
+        finalResult = { ...result, documentos: [...collected.values()] };
+
+        // O protocolo distNSU exige continuidade pelo ultNSU retornado.
+        // Para evitar chamadas desnecessárias, para em 137, 656 ou quando a sequência alcança maxNSU.
+        if (result.cStat !== "138" || result.ultNSU >= result.maxNSU) break;
       }
-      const result = body as DistributionResult;
-      if (result.proximaConsultaEm) {
-        const remaining = Math.ceil((new Date(result.proximaConsultaEm).getTime() - Date.now()) / 1000);
-        if (remaining > 0) setCooldownSeconds(remaining);
-      }
-      if (digits(result.cnpj) !== cnpj) throw new Error("O CNPJ informado não corresponde ao certificado selecionado.");
-      const documents = result.documentos.map(doc => ({ ...doc, cnpj: result.cnpj }));
-      setDistribution({ ...result, documentos: documents });
+
+      if (!finalResult) throw new Error("A SEFAZ não retornou um resultado de distribuição.");
+      setDistribution(finalResult);
+      const documents = [...collected.values()];
       setSessionDocuments(current => {
         const merged = new Map(current.map(doc => [`${doc.cnpj}:${doc.nsu}`, doc]));
         documents.forEach(doc => merged.set(`${doc.cnpj}:${doc.nsu}`, doc));
         return [...merged.values()].sort((a, b) => (a.cnpj ?? "").localeCompare(b.cnpj ?? "") || a.nsu.localeCompare(b.nsu));
       });
-      setPassword("");
-      if (result.cStat === "656")
+      if (finalResult.cStat === "656")
         throw new Error("A SEFAZ aplicou bloqueio por consumo indevido. O NSU retornado foi preservado no controle central. Aguarde o prazo informado antes de consultar novamente.");
-    } catch (e) { setError(e instanceof Error ? e.message : "Erro inesperado na consulta."); }
-    finally { setPassword(""); setCertificate(null); if (fileRef.current) fileRef.current.value = ""; setBusy(false); }
+      if (finalResult.cStat === "138" && finalResult.ultNSU < finalResult.maxNSU)
+        setDistributionProgress("Limite de 5 lotes atingido. A sequência foi salva; você pode continuar em outra consulta.");
+      else if (finalResult.cStat === "137" || finalResult.ultNSU === finalResult.maxNSU)
+        setDistributionProgress("Sincronização concluída. A SEFAZ não indicou novos documentos neste momento.");
+      else
+        setDistributionProgress("Consulta concluída.");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Erro inesperado na consulta.");
+      setDistributionProgress("");
+    } finally {
+      setPassword(""); setCertificate(null); if (fileRef.current) fileRef.current.value = ""; setBusy(false);
+    }
   }
 
   async function queryProtocol(event: FormEvent<HTMLFormElement>) {
@@ -193,7 +225,8 @@ export default function Home() {
         <input id="cnpj" className="text-input" inputMode="numeric" autoComplete="off" placeholder="00.000.000/0000-00" value={cnpj} maxLength={14} onChange={e => setCnpj(digits(e.target.value).slice(0,14))} required />
         <div className="key-meta"><span>O NSU e os intervalos de consulta são controlados centralmente para toda a equipe.</span><span>{cnpj.length}/14</span></div>
         {certificateFields()}
-        <button className="button" type="submit" disabled={busy || cooldownSeconds > 0 || cnpj.length !== 14 || !certificate || !password}>{busy ? <><span className="spinner"/> Consultando SEFAZ...</> : cooldownSeconds > 0 ? <>Aguarde {cooldownLabel} <span>◷</span></> : <>Buscar notas recebidas <span>→</span></>}</button>
+        <button className="button" type="submit" disabled={busy || cooldownSeconds > 0 || cnpj.length !== 14 || !certificate || !password}>{busy ? <><span className="spinner"/> {distributionProgress || "Consultando SEFAZ..."}</> : cooldownSeconds > 0 ? <>Aguarde {cooldownLabel} <span>◷</span></> : <>Buscar notas recebidas <span>→</span></>}</button>
+          {distributionProgress && !busy && <p className="progress-note" role="status">{distributionProgress}</p>}
       </form> : <div className="card">
         <div className="card-title"><div><h2>Consultar situação da nota emitida</h2><p>Consulta protocolo na SEFAZ autorizadora pela chave.</p></div><span className="number">01</span></div>
         <form onSubmit={queryProtocol}>
