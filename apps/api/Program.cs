@@ -85,26 +85,38 @@ app.MapPost("/api/nfe/consultar-chave", async (HttpRequest request, IConfigurati
                 await lockCommand.ExecuteNonQueryAsync(ct);
             }
 
+            await using (var cleanupCommand = new NpgsqlCommand("""
+                DELETE FROM public.sefaz_key_query_attempts
+                WHERE requested_at < now() - interval '2 days'
+                """, rateDb, rateTx))
+            {
+                await cleanupCommand.ExecuteNonQueryAsync(ct);
+            }
+
             await using var countCommand = new NpgsqlCommand("""
-                SELECT COUNT(*), MIN(requested_at)
+                SELECT COUNT(*)::bigint,
+                       EXTRACT(EPOCH FROM MIN(requested_at))::double precision
                 FROM public.sefaz_key_query_attempts
                 WHERE cnpj = @cnpj
-                  AND requested_at > now() - interval '1 hour'
+                  AND requested_at > now() - @window
                 """, rateDb, rateTx);
             countCommand.Parameters.AddWithValue("cnpj", cnpj);
+            countCommand.Parameters.AddWithValue("window", SefazKeyQueryLimit.Window);
             await using var countReader = await countCommand.ExecuteReaderAsync(ct);
             await countReader.ReadAsync(ct);
             var requestsInWindow = countReader.GetInt64(0);
-            var oldestRequest = countReader.IsDBNull(1) ? (DateTimeOffset?)null : countReader.GetFieldValue<DateTimeOffset>(1);
+            var oldestRequest = countReader.IsDBNull(1)
+                ? (DateTimeOffset?)null
+                : DateTimeOffset.FromUnixTimeMilliseconds((long)(countReader.GetDouble(1) * 1000));
             await countReader.CloseAsync();
 
-            if (requestsInWindow >= 20)
+            if (SefazKeyQueryLimit.IsReached(requestsInWindow))
             {
-                var retryAt = oldestRequest?.AddHours(1) ?? DateTimeOffset.UtcNow.AddHours(1);
+                var retryAt = SefazKeyQueryLimit.GetRetryAt(oldestRequest, DateTimeOffset.UtcNow);
                 var seconds = Math.Max(1, (int)Math.Ceiling((retryAt - DateTimeOffset.UtcNow).TotalSeconds));
                 return Results.Json(new
                 {
-                    erro = "Limite de 20 consultas por CNPJ na última hora atingido. Aguarde antes de consultar novamente.",
+                    erro = $"Limite de {SefazKeyQueryLimit.MaxRequests} consultas por CNPJ na última hora atingido. Aguarde antes de consultar novamente.",
                     bloqueadoAte = retryAt,
                     segundosRestantes = seconds,
                     consultasNaUltimaHora = requestsInWindow
@@ -145,6 +157,11 @@ app.MapPost("/api/nfe/consultar-chave", async (HttpRequest request, IConfigurati
     catch (CryptographicException)
     {
         return Results.BadRequest(new { erro = "Não foi possível abrir o certificado. Confira o arquivo e a senha." });
+    }
+    catch (NpgsqlException ex)
+    {
+        app.Logger.LogError("Falha no limitador centralizado de consultas por CNPJ: {ErrorType}", ex.GetType().Name);
+        return Results.Problem(title: "Não foi possível validar o limite de consultas no banco centralizado.", statusCode: 503);
     }
     catch (TaskCanceledException) when (!ct.IsCancellationRequested)
     {
